@@ -1,0 +1,53 @@
+{
+  "ui": {
+    "opacity": 0.88,
+    "width": 580,
+    "height": 680,
+    "background_color": "#121212",
+    "text_color": "#E0E0E0",
+    "accent_color": "#4F46E5",
+    "font_size": 13,
+    "always_on_top": true,
+    "click_through": false,
+    "stealth": true,
+    "screen_share_stealth": true,
+    "focus_protection": true
+  },
+  "hotkeys": {
+    "force_answer": "<ctrl>+<shift>+<space>",
+    "analyze_media": "<ctrl>+<shift>+m",
+    "screen_solve": "<ctrl>+<shift>+s",
+    "clear": "<ctrl>+<shift>+c",
+    "toggle_visibility": "<ctrl>+<shift>+h",
+    "toggle_click_through": "<ctrl>+<shift>+x",
+    "open_settings": "<ctrl>+<shift>+p"
+  },
+  "audio": {
+    "sample_rate": 16000,
+    "frame_duration": 0.5,
+    "silence_duration": 1.2,
+    "rms_threshold": 0.015,
+    "device_name": null
+  },
+  "transcriber": {
+    "mode": "auto",
+    "deepgram_model": "nova-2",
+    "whisper_model": "tiny.en",
+    "endpointing": 1000
+  },
+  "llm": {
+    "provider": "nvidia",
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "text_model": "nvidia/nemotron-3-super-120b-a12b",
+    "vision_model": "nvidia/nemotron-3-super-120b-a12b",
+    "vision_provider": "ornith",
+    "vision_base_url": "https://princess-guacamole-siding.ngrok-free.dev/v1",
+    "context_history_turns": 4,
+    "temperature": 0.4,
+    "max_tokens": 1024
+  },
+  "target_window": "MyGov Quiz is an online platform that offers quizzes - Google Chrome",
+  "solver_mode": "auto",
+  "auto_click_answer": false,
+  "concise_answer": true
+}

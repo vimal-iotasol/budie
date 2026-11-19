@@ -1,0 +1,23 @@
+# Core Dependencies for Budie
+PyQt6>=6.6.0
+soundcard>=0.4.3
+numpy>=1.26.0
+groq>=0.11.0
+deepgram-sdk>=3.0.0
+mss>=9.0.1
+pynput>=1.7.6
+python-dotenv>=1.0.0
+pydantic>=2.5.0
+Pillow>=10.0.0
+httpx>=0.27.0
+# Optional: native OpenAI SDK (falls back to httpx streaming if absent)
+openai>=1.0.0
+# Optional / Local STT: faster-whisper for 100% offline speech recognition
+faster-whisper>=1.0.0
+# Optional: Resume / job description file parsing (PDF & DOCX)
+pypdf>=4.0.0
+python-docx>=1.0.0
+# Optional: On-screen text OCR for test/exam question extraction (no system binary needed)
+rapidocr-onnxruntime>=1.3.0
+# Optional: Alternative OCR engine (requires Tesseract-OCR system binary)
+pytesseract>=0.3.10

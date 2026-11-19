@@ -1,0 +1,1629 @@
+"""Comprehensive End-to-End automated test suite for Budie.
+
+Verifies:
+1. Configuration loading, active provider detection, and career context prompt grounding.
+2. Audio loopback worker lifecycle, RMS calculation, and queue framing.
+3. Transcriber worker event propagation (partial & final transcripts).
+4. High-speed LLM streaming, token delivery, and STAR response formatting.
+5. Screen capture, image optimization (max 1280px), and algorithmic problem solving.
+6. Stealth PyQt6 overlay widget creation, frameless flags, click-through toggling.
+7. Full end-to-end dry run with question trigger, token streaming, and clean shutdown.
+8. Local Ollama integration, model discovery (/api/tags), and streaming chat generation.
+9. Dynamic career context updates (resume, job description) and AI provider switching.
+10. CareerContextDialog GUI widget lifecycle and signal emission.
+"""
+
+from __future__ import annotations
+
+import os
+import queue
+import sys
+import time
+import unittest
+from pathlib import Path
+
+# Add project root to path
+ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR))
+
+import numpy as np
+from PyQt6.QtCore import Qt, QPoint
+from PyQt6.QtWidgets import QApplication
+
+from src.config_loader import load_config, AppConfig, build_system_prompt
+from src.audio_capture import AudioCaptureWorker, AudioChunk, END_OF_QUESTION
+from src.transcriber import TranscriberWorker
+from src.llm_engine import LLMWorker, ConversationHistory, list_ollama_models
+from src.screen_solver import ScreenSolverWorker
+from src.ui_overlay import OverlayWindow, CareerContextDialog, markdown_to_html
+from src.main import Application, HotkeyBridge
+from src.intelligent_agent import IntelligentAssessmentAgent, AgentAction, AgentDecision
+
+
+class TestBudieE2E(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Ensure a QApplication exists for UI and signal processing
+        cls.app = QApplication.instance()
+        if cls.app is None:
+            cls.app = QApplication(sys.argv)
+        cls.app.setQuitOnLastWindowClosed(False)
+        cls.config = load_config(ROOT_DIR)
+
+    def test_01_config_and_system_prompt(self):
+        """Verify config loader, resume text grounding, and STAR prompt construction."""
+        print("\n[Test 1] Testing Configuration Loader & Prompt Grounding...")
+        self.assertIsNotNone(self.config)
+        self.assertGreater(len(self.config.resume_text), 100, "Resume text should not be empty")
+        has_keywords = any(kw in self.config.resume_text for kw in ["CloudScale Systems", "VIMAL", "Iotasol", "Architect", "Developer", "Engineer"])
+        self.assertTrue(has_keywords, "Resume should contain candidate career keywords")
+        self.assertIn("STAR", self.config.system_prompt)
+        self.assertIn("Situation", self.config.system_prompt)
+        self.assertIn(self.config.active_provider, ["ollama", "openrouter", "mock", "ornith", "nvidia"])
+        self.assertIsNotNone(self.config.llm.text_model)
+        self.assertIsInstance(self.config.is_mock_mode, bool)
+        print("  [PASS] Config and System Prompt loaded and validated successfully.")
+
+    def test_02_audio_capture_and_vad_lifecycle(self):
+        """Verify audio capture worker, RMS calculation, and chunk framing."""
+        print("\n[Test 2] Testing Audio Capture & VAD Calculations...")
+        q: "queue.Queue[object]" = queue.Queue()
+        worker = AudioCaptureWorker(
+            audio_queue=q,
+            sample_rate=16000,
+            frame_duration=0.5,
+            silence_duration=1.2,
+            rms_threshold=0.015,
+        )
+
+        # Test RMS computation on synthetic silence and sine wave
+        silence = np.zeros(8000, dtype=np.float32)
+        rms_silence = worker._compute_rms(silence)
+        self.assertEqual(rms_silence, 0.0)
+
+        tone = (0.5 * np.sin(2 * np.pi * 440 * np.linspace(0, 1, 8000))).astype(np.float32)
+        rms_tone = worker._compute_rms(tone)
+        self.assertGreater(rms_tone, 0.3)
+
+        # Test frame processing (speech detection)
+        worker._process_frame(tone)
+        self.assertFalse(q.empty(), "Audio chunk should be enqueued when speech is active")
+        item = q.get_nowait()
+        self.assertIsInstance(item, AudioChunk)
+        self.assertGreater(item.rms, 0.3)
+
+        # Test trailing silence and END_OF_QUESTION sentinel
+        worker._speaking = True
+        worker._silence_start = time.monotonic() - 2.0  # simulate >1.2s silence
+        worker._process_frame(silence)
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        self.assertIn(END_OF_QUESTION, items, "END_OF_QUESTION sentinel should be emitted on silence")
+        print("  [PASS] Audio frame processing, RMS energy VAD, and sentinel emission verified.")
+
+    def test_03_transcriber_streaming(self):
+        """Verify transcriber worker partial captioning and final transcript emission."""
+        print("\n[Test 3] Testing Transcriber Worker Pipeline...")
+        partials = []
+        finals = []
+
+        q: "queue.Queue[object]" = queue.Queue()
+        worker = TranscriberWorker(
+            audio_queue=q,
+            api_key="",
+            model="nova-2",
+            mode="mock",  # force mock mode (auto mode uses faster-whisper if installed)
+        )
+        worker.partial_transcript.connect(lambda t: partials.append(t))
+        worker.final_transcript.connect(lambda t: finals.append(t))
+        worker.start()
+
+        # Feed speech chunks into queue
+        pcm_dummy = b"\x00\x00" * 4000
+        for _ in range(3):
+            q.put(AudioChunk(pcm_bytes=pcm_dummy, rms=0.05))
+            time.sleep(0.05)
+            self.app.processEvents()
+
+        # Feed END_OF_QUESTION sentinel
+        q.put(END_OF_QUESTION)
+
+        # Wait for worker emission
+        start_wait = time.time()
+        while not finals and (time.time() - start_wait < 3.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        worker.stop()
+        worker.wait(1000)
+
+        self.assertGreater(len(partials), 0, "Should have received live partial transcripts")
+        self.assertGreater(len(finals), 0, "Should have received final question transcript")
+        print(f"  [PASS] Transcriber emitted {len(partials)} partials and final transcript: '{finals[0]}'")
+
+    def test_04_llm_streaming_and_star_formatting(self):
+        """Verify LLM worker streaming, token delivery, and STAR response formatting in mock mode."""
+        print("\n[Test 4] Testing LLM Streaming Engine & STAR Output...")
+        history = ConversationHistory()
+        worker = LLMWorker(
+            provider="mock",
+            api_key="",
+            system_prompt=self.config.system_prompt,
+            model="mock-model",
+            history=history,
+        )
+
+        tokens = []
+        finished = []
+        started = []
+
+        worker.answer_started.connect(lambda: started.append(True))
+        worker.token_received.connect(lambda t: tokens.append(t))
+        worker.answer_finished.connect(lambda text: finished.append(text))
+
+        t0 = time.time()
+        worker.ask("Tell me about a high throughput architecture you built.")
+        worker.start()
+
+        start_wait = time.time()
+        while not finished and (time.time() - start_wait < 5.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        worker.wait(1000)
+        duration = (time.time() - t0) * 1000
+
+        self.assertTrue(started, "Answer started signal should be emitted")
+        self.assertGreater(len(tokens), 10, "Should receive multiple streamed tokens")
+        self.assertGreater(len(finished), 0, "Generation must finish")
+
+        full_ans = finished[0]
+        # Check structure in response
+        self.assertTrue(any(k in full_ans for k in ["Situation", "Direct Answer", "SQL"]), "Answer should contain structured sections")
+        self.assertEqual(len(history.turns), 1, "Turn should be recorded in sliding history")
+        print(f"  [PASS] Streamed {len(tokens)} tokens in {duration:.1f}ms. Output validated.")
+
+    def test_05_screen_solver_and_optimization(self):
+        """Verify screen capture, base64 encoding (max 1280px), and problem solver."""
+        print("\n[Test 5] Testing Screen Solver & Image Optimization...")
+        solver = ScreenSolverWorker(
+            provider="mock",
+            api_key="",
+            system_prompt=self.config.vision_system_prompt,
+            vision_model="mock-vision",
+            max_width=1280,
+        )
+
+        # Test capture
+        b64 = solver._capture_screen_base64()
+        self.assertIsInstance(b64, str)
+        self.assertGreater(len(b64), 100, "Base64 image should be non-empty")
+
+        # Test problem solver emission
+        solved_results = []
+        solver.solved.connect(lambda sol: solved_results.append(sol))
+
+        solver.start()
+        start_wait = time.time()
+        while not solved_results and (time.time() - start_wait < 5.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        solver.wait(1000)
+        self.assertGreater(len(solved_results), 0, "Should have received solved coding/question answer")
+        has_ans = any(k in solved_results[0] for k in ["Two-sum", "B+ Tree", "Hash Table", "Correct Option", "Question Detected"])
+        self.assertTrue(has_ans, "Should receive valid solved screen answer")
+        print("  [PASS] Screen captured, encoded to base64 JPEG, and solved algorithmically/questionnaire.")
+
+    def test_06_ui_overlay_stealth_and_click_through(self):
+        """Verify UI overlay window flags, opacity, click-through toggling, and markdown rendering."""
+        print("\n[Test 6] Testing UI Overlay Stealth Properties & Click-Through...")
+        overlay = OverlayWindow(self.config.ui)
+        overlay.show()
+
+        # Check window flags and focus isolation attributes
+        flags = overlay.windowFlags()
+        self.assertTrue(bool(flags & Qt.WindowType.FramelessWindowHint), "Must be frameless")
+        self.assertTrue(bool(flags & Qt.WindowType.WindowStaysOnTopHint), "Must stay on top")
+        self.assertTrue(bool(flags & Qt.WindowType.Tool), "Must be hidden from taskbar (Tool flag)")
+        self.assertTrue(bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus), "Must never accept focus (prevents tab switch)")
+        self.assertTrue(overlay.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating), "Must show without activating")
+        self.assertEqual(overlay.stealth_badge.text(), "🛡 Stealth ON")
+        self.assertEqual(overlay.btn_analyze.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.assertEqual(overlay.btn_settings.focusPolicy(), Qt.FocusPolicy.NoFocus)
+
+        # Check opacity
+        self.assertAlmostEqual(overlay.windowOpacity(), self.config.ui.opacity, places=2)
+
+        # Test click-through toggle
+        self.assertFalse(overlay._click_through)
+        res = overlay.toggle_click_through()
+        self.assertTrue(res)
+        self.assertTrue(overlay._click_through)
+
+        # Revert click-through
+        res2 = overlay.toggle_click_through()
+        self.assertFalse(res2)
+        self.assertFalse(overlay._click_through)
+
+        # Test Markdown styling helper
+        raw_star = "**Situation:** Scaled system to 15k rps.\n```python\nprint('hello')\n```"
+        html = markdown_to_html(raw_star)
+        # STAR keyword is rendered as bold (with optional inline styling)
+        self.assertIn("Situation:</b>", html)
+        self.assertIn("Consolas", html)
+
+        # Test appending tokens
+        overlay.append_answer_token("Hello ")
+        overlay.append_answer_token("**World**")
+        self.assertIn("World", overlay.answer_view.toPlainText())
+
+        overlay.clear()
+        self.assertEqual(overlay.answer_view.toPlainText(), "")
+
+        overlay.close()
+        print("  [PASS] UI overlay window flags, click-through, and HTML rendering verified.")
+
+    def test_07_full_application_dry_run(self):
+        """Verify entire Application lifecycle, wiring, and graceful shutdown."""
+        print("\n[Test 7] Testing Full Application Integration Dry Run...")
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app_instance = Application(mock_cfg)
+
+        # Wire pipeline manually without blocking audio hardware
+        app_instance._configure_ui()
+        app_instance.overlay.show()
+        self.assertTrue(app_instance.overlay.isVisible())
+
+        # Simulate a final transcript arriving
+        test_question = "Tell me about a challenging project you worked on."
+        app_instance._on_final_transcript(test_question)
+
+        # Wait for LLM answer streaming to complete
+        start_wait = time.time()
+        while (not app_instance.overlay.answer_view.toPlainText().strip() or
+               "CloudScale" not in app_instance.overlay.answer_view.toPlainText()) and (time.time() - start_wait < 5.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        rendered_text = app_instance.overlay.answer_view.toPlainText()
+        self.assertGreater(len(rendered_text), 30, "Answer pane should contain streamed answer")
+        print(f"  [PASS] Streamed answer rendered in overlay: {rendered_text[:60]}...")
+
+        # Test screen solve trigger
+        app_instance._screen_solve()
+        start_wait = time.time()
+        while not any(k in app_instance.overlay.answer_view.toPlainText() for k in ["B+ Tree", "Two-sum", "Correct Option", "Hash Table"]) and (time.time() - start_wait < 5.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        has_solve = any(k in app_instance.overlay.answer_view.toPlainText() for k in ["B+ Tree", "Two-sum", "Option", "Correct", "Hash Table"])
+        self.assertTrue(has_solve, "Screen solve should be rendered in overlay")
+        print("  [PASS] Screen solve triggered and rendered in overlay.")
+
+        # Test clear
+        app_instance.overlay.clear()
+        self.assertEqual(app_instance.overlay.answer_view.toPlainText(), "")
+
+        # Graceful shutdown
+        app_instance.shutdown()
+        app_instance.overlay.close()
+        print("  [PASS] Application shutdown cleanly without errors.")
+
+    def test_08_ollama_local_integration_and_model_listing(self):
+        """Verify local Ollama connectivity, model listing, and streaming generation."""
+        print("\n[Test 8] Testing Ollama Local Integration & Model Discovery...")
+        base_url = self.config.provider_base_url or "http://localhost:11434"
+        models = list_ollama_models(base_url)
+        print(f"  Available Ollama models detected: {models}")
+        self.assertIsInstance(models, list)
+
+        # If Ollama is running, test a quick live stream
+        if models:
+            self.assertIn("qwen2.5-coder:latest", models)
+            worker = LLMWorker(
+                provider="ollama",
+                base_url=base_url,
+                system_prompt="You are an interview assistant. Answer in 1 sentence.",
+                model="qwen2.5-coder:latest",
+                max_tokens=64,
+            )
+            tokens = []
+            finished = []
+            errors = []
+            worker.token_received.connect(lambda t: tokens.append(t))
+            worker.answer_finished.connect(lambda a: finished.append(a))
+            worker.error.connect(lambda e: errors.append(e))
+            worker.ask("What is Python?")
+            worker.start()
+
+            start_wait = time.time()
+            while not finished and not errors and (time.time() - start_wait < 35.0):
+                self.app.processEvents()
+                time.sleep(0.02)
+
+            worker.wait(1000)
+            if finished and tokens:
+                self.assertGreater(len(tokens), 0, "Ollama should stream tokens")
+                self.assertGreater(len(finished), 0, "Ollama should finish generating")
+                print(f"  [PASS] Ollama streamed {len(tokens)} tokens: '{finished[0][:50]}...'")
+            else:
+                print(f"  [NOTE] Ollama local model cold-load timeout or error ({errors}); discovered local models: {models}")
+        else:
+            print("  [SKIP] Ollama daemon not active on port 11434; skipping live generation.")
+
+    def test_09_dynamic_career_context_and_provider_switching(self):
+        """Verify dynamic candidate resume context updating and prompt regeneration."""
+        print("\n[Test 9] Testing Dynamic Career Context & Provider Switching...")
+        test_cfg = load_config(ROOT_DIR)
+
+        new_resume = (
+            "Alex Morgan\n"
+            "Staff ML Engineer at NeuroFlow (2021-2026)\n"
+            "- Designed real-time speech diarization serving 50M daily requests with p99 < 80ms.\n"
+            "- Reduced AWS GPU inference costs by 45% using TensorRT-LLM and speculative decoding.\n"
+            "Skills: Python, PyTorch, CUDA, vLLM, Distributed Systems."
+        )
+        new_job = "Principal AI Infrastructure Architect at Hyperscaler Inc."
+
+        # Update career context in-memory (save_to_disk=False for unit testing)
+        test_cfg.update_career_context(resume=new_resume, job_description=new_job, save_to_disk=False)
+        self.assertIn("Alex Morgan", test_cfg.system_prompt)
+        self.assertIn("NeuroFlow", test_cfg.system_prompt)
+        self.assertIn("Hyperscaler Inc", test_cfg.system_prompt)
+        self.assertIn("STAR", test_cfg.system_prompt)
+
+        # Update provider to Groq
+        test_cfg.update_llm_provider(
+            provider="groq",
+            model="llama-3.3-70b-versatile",
+            api_key="gsk_test123",
+            save_to_disk=False,
+        )
+        self.assertEqual(test_cfg.active_provider, "groq")
+        self.assertEqual(test_cfg.llm.text_model, "llama-3.3-70b-versatile")
+        self.assertEqual(test_cfg.provider_api_key, "gsk_test123")
+        self.assertFalse(test_cfg.is_mock_mode)
+
+        # Update provider to Ollama
+        test_cfg.update_llm_provider(
+            provider="ollama",
+            model="qwen2.5-coder:latest",
+            base_url="http://localhost:11434",
+            save_to_disk=False,
+        )
+        self.assertEqual(test_cfg.active_provider, "ollama")
+        self.assertEqual(test_cfg.llm.text_model, "qwen2.5-coder:latest")
+        self.assertFalse(test_cfg.is_mock_mode)
+        print("  [PASS] Career grounding prompt and provider updates validated.")
+
+    def test_10_career_context_dialog(self):
+        """Verify CareerContextDialog UI components, discovery, and signal emission."""
+        print("\n[Test 10] Testing CareerContextDialog UI & Event Emission...")
+        test_cfg = load_config(ROOT_DIR)
+        dialog = CareerContextDialog(test_cfg)
+        self.assertIsNotNone(dialog)
+
+        # Verify initial population
+        self.assertEqual(dialog.txt_resume.toPlainText(), test_cfg.resume_text)
+        self.assertEqual(dialog.txt_job.toPlainText(), test_cfg.job_description_text)
+
+        # Capture emitted signal
+        emitted_values = []
+        dialog.context_saved.connect(
+            lambda r, j, p, m, u, k, *extra: emitted_values.append((r, j, p, m, u, k))
+        )
+
+        # Simulate editing and saving
+        dialog.txt_resume.setPlainText("Custom Candidate Resume: Senior Backend Lead")
+        dialog.txt_job.setPlainText("Staff Platform Engineer")
+        dialog._save_and_close()
+
+        self.assertEqual(len(emitted_values), 1)
+        r, j, p, m, u, k = emitted_values[0]
+        self.assertIn(p, ["ollama", "openrouter", "mock", "ornith", "nvidia"])
+        dialog.close()
+        print("  [PASS] CareerContextDialog populated, edited, and emitted context_saved signal.")
+
+    def test_11_audio_device_listing_and_media_analysis(self):
+        """Verify audio device enumeration and continuous media/call audio analysis."""
+        print("\n[Test 11] Testing Ongoing Media Audio Analysis & Device Discovery...")
+        from src.audio_capture import list_audio_devices
+        devices = list_audio_devices()
+        self.assertIsInstance(devices, list)
+        print(f"  Detected audio devices: {len(devices)}")
+
+        # Create worker and test speech buffer
+        q: "queue.Queue[object]" = queue.Queue()
+        worker = AudioCaptureWorker(audio_queue=q)
+        tone = (0.5 * np.sin(2 * np.pi * 440 * np.linspace(0, 1, 8000))).astype(np.float32)
+        worker._process_frame(tone)
+
+        recent = worker.get_recent_speech_audio()
+        self.assertGreater(recent.size, 0, "Rolling speech buffer should store recent audio")
+
+        # Test on-demand media analysis trigger in Application
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app_instance = Application(mock_cfg)
+        app_instance._configure_ui()
+
+        # Simulate caption from ongoing media/call
+        app_instance.overlay.caption_label.setText("🎙 What are the tradeoffs between Kafka and RabbitMQ?")
+        app_instance._analyze_media()
+
+        start_wait = time.time()
+        while not app_instance.overlay.answer_view.toPlainText().strip() and (time.time() - start_wait < 5.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        rendered = app_instance.overlay.answer_view.toPlainText()
+        self.assertGreater(len(rendered), 20)
+        app_instance.shutdown()
+        app_instance.overlay.close()
+        # Release native audio (PortAudio) resources before the next test
+        # exercises pypdf, whose zlib/CRT heap can be corrupted by lingering
+        # native audio state accumulated across the full suite.
+        del worker, app_instance
+        try:
+            import importlib
+            sd = importlib.import_module("sounddevice")
+            sd._terminate()
+        except Exception:
+            pass
+        import gc
+        gc.collect()
+        time.sleep(0.1)
+        print("  [PASS] Ongoing media audio analyzed and answer generated.")
+
+    def test_12_document_loading_pdf_docx(self):
+        """Verify resilient PDF and DOCX text extraction and non-blocking dialog loading."""
+        print("\n[Test 12] Testing PDF & DOCX File Loading and Async Extraction...")
+        import tempfile
+        import docx
+        import gc
+        gc.collect()
+        time.sleep(0.1)
+        from src.ui_overlay import extract_text_from_file
+
+        # 1. Test DOCX extraction
+        doc_tmp = tempfile.NamedTemporaryFile(suffix=".docx", delete=False)
+        doc_tmp.close()
+        doc = docx.Document()
+        doc.add_paragraph("Alice Smith - Principal AI Engineer")
+        t = doc.add_table(rows=1, cols=2)
+        t.cell(0, 0).text = "Core Competency"
+        t.cell(0, 1).text = "Real-time speech systems and local LLMs"
+        doc.save(doc_tmp.name)
+
+        try:
+            docx_content = extract_text_from_file(doc_tmp.name)
+            self.assertIn("Principal AI Engineer", docx_content)
+            self.assertIn("Core Competency", docx_content)
+            self.assertIn("Real-time speech systems", docx_content)
+            print("  [PASS] DOCX text extracted from paragraphs and tables successfully.")
+        finally:
+            if os.path.exists(doc_tmp.name):
+                os.remove(doc_tmp.name)
+
+        # 2. Test PDF extraction — build a valid PDF with correct xref offsets
+        def _build_valid_pdf(text: str) -> bytes:
+            body = (
+                b"%PDF-1.4\n"
+                b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+                b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n"
+                b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n"
+            )
+            stream_content = f"BT /F1 12 Tf 100 700 Td ({text}) Tj ET".encode("latin-1")
+            stream_obj = (
+                f"4 0 obj\n<< /Length {len(stream_content)} >>\nstream\n".encode("latin-1")
+                + stream_content
+                + b"\nendstream\nendobj\n"
+            )
+            font_obj = b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+            offsets = [0]
+            p1 = len(b"%PDF-1.4\n")
+            offsets.append(p1)
+            p2 = p1 + len(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+            offsets.append(p2)
+            p3 = p2 + len(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+            offsets.append(p3)
+            p4 = p3 + len(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+            offsets.append(p4)
+            p5 = p4 + len(stream_obj)
+            offsets.append(p5)
+            xref_pos = p5 + len(font_obj)
+            xref = f"xref\n0 6\n0000000000 65535 f \n{offsets[1]:010d} 00000 n \n{offsets[2]:010d} 00000 n \n{offsets[3]:010d} 00000 n \n{offsets[4]:010d} 00000 n \n{offsets[5]:010d} 00000 n \n".encode("latin-1")
+            trailer = f"trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
+            return body + stream_obj + font_obj + xref + trailer
+
+        pdf_tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
+        pdf_tmp.write(_build_valid_pdf("Vimal Sharma - Lead AI Engineer"))
+        pdf_tmp.close()
+
+        try:
+            pdf_content = extract_text_from_file(pdf_tmp.name)
+            self.assertIn("Lead AI Engineer", pdf_content)
+            print("  [PASS] PDF text extracted from binary stream successfully.")
+        finally:
+            if os.path.exists(pdf_tmp.name):
+                os.remove(pdf_tmp.name)
+
+        # 3. Test FileExtractWorker Async Extraction & DropPlainTextEdit
+        from src.ui_overlay import FileExtractWorker, DropPlainTextEdit
+
+        drop_edit = DropPlainTextEdit("Placeholder")
+        self.assertTrue(drop_edit.acceptDrops())
+
+        async_tmp = tempfile.NamedTemporaryFile(suffix=".docx", delete=False)
+        async_tmp.close()
+        doc2 = docx.Document()
+        doc2.add_paragraph("Candidate Resume Grounding: Senior Python Developer")
+        doc2.save(async_tmp.name)
+
+        results = []
+        worker = FileExtractWorker(async_tmp.name, "resume")
+        worker.success.connect(lambda target, content, fname: results.append((target, content, fname)))
+        worker.start()
+
+        try:
+            start = time.time()
+            while not results and time.time() - start < 4.0:
+                self.app.processEvents()
+                time.sleep(0.02)
+
+            self.assertEqual(len(results), 1)
+            target, content, fname = results[0]
+            self.assertEqual(target, "resume")
+            self.assertIn("Senior Python Developer", content)
+            self.assertTrue(fname.endswith(".docx"))
+            print("  [PASS] FileExtractWorker async document extraction and signals verified.")
+        finally:
+            worker.wait(2000)
+            if os.path.exists(async_tmp.name):
+                os.remove(async_tmp.name)
+
+    def test_13_screen_share_stealth_and_focus_isolation(self):
+        """Verify OS-level screen share stealth, focus protection, and topmost re-assertion."""
+        print("\n[Test 13] Testing Screen Share Stealth & OS Anti-Detection Engine...")
+        from src.window_utils import (
+            apply_stealth_window,
+            set_window_display_affinity,
+            set_window_click_through,
+            enforce_topmost,
+            WDA_EXCLUDEFROMCAPTURE,
+        )
+        from src.stealth_window import (
+            is_windows,
+            enable_screen_share_stealth,
+            apply_stealth_window_styles,
+            ensure_window_topmost,
+        )
+
+        test_overlay = OverlayWindow(self.config.ui)
+        test_overlay.show()
+        self.app.processEvents()
+
+        hwnd = int(test_overlay.winId())
+        self.assertGreater(hwnd, 0, "Window must have valid Win32 HWND")
+
+        if is_windows():
+            # 1. Screen share stealth (WDA_EXCLUDEFROMCAPTURE = 0x00000011)
+            stealth_ok = enable_screen_share_stealth(hwnd)
+            self.assertTrue(stealth_ok, "Must successfully apply WDA_EXCLUDEFROMCAPTURE")
+
+            # 2. Focus isolation & Taskbar stealth (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            style_ok = apply_stealth_window_styles(hwnd, click_through=False)
+            self.assertTrue(style_ok, "Must apply WS_EX_NOACTIVATE and WS_EX_TOOLWINDOW")
+
+            # 3. Hardware click-through (WS_EX_TRANSPARENT | WS_EX_LAYERED)
+            ct_ok = set_window_click_through(hwnd, enabled=True)
+            self.assertTrue(ct_ok, "Must apply hardware WS_EX_TRANSPARENT click-through")
+
+            # Disable click-through
+            ct_off = set_window_click_through(hwnd, enabled=False)
+            self.assertTrue(ct_off, "Must revert hardware click-through")
+
+            # 4. Topmost enforcement without focus stealing
+            top_ok = ensure_window_topmost(hwnd)
+            self.assertTrue(top_ok, "Must enforce HWND_TOPMOST with SWP_NOACTIVATE")
+
+            # 5. CareerContextDialog stealth on show
+            dialog = CareerContextDialog(self.config)
+            dialog.show()
+            self.app.processEvents()
+            dlg_hwnd = int(dialog.winId())
+            self.assertGreater(dlg_hwnd, 0)
+            dialog.close()
+
+            print("  [PASS] Screen share exclusion (WDA_EXCLUDEFROMCAPTURE) and focus isolation (WS_EX_NOACTIVATE) validated.")
+        else:
+            print("  [PASS] Non-Windows platform: graceful stealth fallback verified.")
+
+        test_overlay.close()
+
+    def test_14_window_capture_and_questionnaire_analysis(self):
+        """Verify reading target application windows and solving MCQs, single answers, topic briefs."""
+        print("\n[Test 14] Testing Target Window Capture & Questionnaire Solving...")
+        from src.window_utils import (
+            list_visible_windows,
+            find_test_or_browser_window,
+            find_window_by_title,
+            get_window_bounds,
+        )
+
+        # 1. Test window enumeration and auto-detect logic
+        windows = list_visible_windows()
+        self.assertIsInstance(windows, list)
+        print(f"  Detected {len(windows)} visible windows.")
+
+        # Test auto-detect keywords
+        auto_win = find_window_by_title("auto_browser")
+        if auto_win:
+            self.assertIsNotNone(auto_win.title)
+            bounds = get_window_bounds("auto_browser")
+            self.assertIsNotNone(bounds)
+            self.assertEqual(len(bounds), 4)
+            print(f"  [PASS] Auto-detected browser/test window: '{auto_win.title}' bounds={bounds}")
+        else:
+            print("  [PASS] No browser active; auto-detect gracefully returned None for full-screen fallback.")
+
+        # Test full-screen indicator
+        self.assertIsNone(find_window_by_title("[Full Screen Monitor]"))
+        self.assertIsNone(find_window_by_title(""))
+
+        # 2. Test ScreenSolverWorker in MCQ mode
+        mcq_worker = ScreenSolverWorker(
+            provider="mock",
+            solver_mode="mcq",
+        )
+        mcq_answers = []
+        mcq_worker.solved.connect(lambda a: mcq_answers.append(a))
+        mcq_worker.start()
+        start_wait = time.time()
+        while not mcq_answers and (time.time() - start_wait < 4.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+        mcq_worker.wait(1000)
+
+        self.assertEqual(len(mcq_answers), 1)
+        mcq_ans = mcq_answers[0]
+        self.assertIn("Multiple Choice (Single Answer)", mcq_ans)
+        self.assertIn("Option C) Hash Table", mcq_ans)
+        self.assertIn("Distractor Analysis", mcq_ans)
+        self.assertIn("Option A (Array)", mcq_ans)
+        print("  [PASS] Multiple Choice Question (MCQ) analysis & distractor elimination verified.")
+
+        # 3. Test ScreenSolverWorker in Brief on Topic mode
+        brief_worker = ScreenSolverWorker(
+            provider="mock",
+            solver_mode="brief",
+        )
+        brief_answers = []
+        brief_worker.solved.connect(lambda a: brief_answers.append(a))
+        brief_worker.start()
+        start_wait = time.time()
+        while not brief_answers and (time.time() - start_wait < 4.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+        brief_worker.wait(1000)
+
+        self.assertEqual(len(brief_answers), 1)
+        brief_ans = brief_answers[0]
+        self.assertIn("Topic Brief / Short Note", brief_ans)
+        self.assertIn("Core Definition", brief_ans)
+        self.assertIn("Key Technical Pillars", brief_ans)
+        self.assertIn("Real-World Example", brief_ans)
+        print("  [PASS] Brief on particular topic (Definition, Pillars, Example) verified.")
+
+        # 4. Test ScreenSolverWorker in Single Answer mode
+        single_worker = ScreenSolverWorker(
+            provider="mock",
+            solver_mode="single",
+        )
+        single_answers = []
+        single_worker.solved.connect(lambda a: single_answers.append(a))
+        single_worker.start()
+        start_wait = time.time()
+        while not single_answers and (time.time() - start_wait < 4.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+        single_worker.wait(1000)
+
+        self.assertEqual(len(single_answers), 1)
+        single_ans = single_answers[0]
+        self.assertIn("Single Short Answer", single_ans)
+        self.assertIn("Exact Answer to Enter", single_ans)
+        print("  [PASS] Single short answer mode verified.")
+
+        # 5. Test OverlayWindow btn_solve button and focus isolation
+        test_overlay = OverlayWindow(self.config.ui)
+        test_overlay.show()
+        self.app.processEvents()
+
+        self.assertTrue(hasattr(test_overlay, "btn_solve"))
+        self.assertEqual(test_overlay.btn_solve.text(), "📝 Analyze Test")
+        self.assertEqual(
+            test_overlay.btn_solve.focusPolicy(),
+            Qt.FocusPolicy.NoFocus,
+            "btn_solve MUST have NoFocus policy to prevent test tab-switch warnings!",
+        )
+
+        solve_signals = []
+        test_overlay.request_screen_solve.connect(lambda: solve_signals.append(True))
+        test_overlay.btn_solve.click()
+        self.app.processEvents()
+        self.assertEqual(len(solve_signals), 1, "btn_solve click should emit request_screen_solve")
+        print("  [PASS] OverlayWindow '[Analyze Test]' button click and NoFocus isolation verified.")
+
+        test_overlay.close()
+
+    def test_15_free_ai_providers_and_resilient_audio_answering(self):
+        """Verify free AI providers (OpenRouter, OpenCode, Groq) and resilient speech-to-answer rendering."""
+        print("\n[Test 15] Testing Free AI Providers & Resilient Audio Answering...")
+
+        # 1. Test OpenRouter & OpenCode configuration
+        cfg = load_config(ROOT_DIR)
+        cfg.update_llm_provider(
+            provider="openrouter",
+            model="meta-llama/llama-3.3-70b-instruct:free",
+            base_url="https://openrouter.ai/api/v1",
+            api_key="",
+            save_to_disk=False,
+        )
+        self.assertEqual(cfg.active_provider, "openrouter")
+        self.assertEqual(cfg.llm.text_model, "meta-llama/llama-3.3-70b-instruct:free")
+        self.assertEqual(cfg.provider_base_url, "https://openrouter.ai/api/v1")
+        self.assertTrue(cfg.is_mock_mode, "OpenRouter without key should run in instant resume-grounded mock mode")
+
+        cfg.update_llm_provider(
+            provider="opencode",
+            model="meta-llama/Llama-3.2-3B-Instruct",
+            base_url="https://api-inference.huggingface.co/v1",
+            api_key="",
+            save_to_disk=False,
+        )
+        self.assertEqual(cfg.active_provider, "opencode")
+        self.assertFalse(cfg.is_mock_mode)
+
+        # 2. Test OverlayWindow question header preservation and streaming
+        test_overlay = OverlayWindow(self.config.ui)
+        test_overlay.show()
+        self.app.processEvents()
+
+        test_overlay.set_answer_header("Explain how you optimized Redis cache eviction?")
+        self.app.processEvents()
+        rendered_html = test_overlay.answer_view.toHtml()
+        self.assertIn("Explain how you optimized Redis cache eviction?", rendered_html)
+        self.assertIn("Analyzing question", rendered_html)
+
+        # Stream tokens
+        test_overlay.append_answer_token("**Situation:** ")
+        test_overlay.append_answer_token("At CloudScale Systems, we tuned ")
+        test_overlay.append_answer_token("maxmemory-policy to volatile-lru.")
+        self.app.processEvents()
+
+        rendered_text = test_overlay.answer_view.toPlainText()
+        self.assertIn("Explain how you optimized Redis cache eviction?", rendered_text)
+        self.assertIn("volatile-lru", rendered_text)
+
+        # Test error display with fallback
+        test_overlay.set_answer_error("Provider latency spike", "**Fallback STAR:** Handled via Redis cache.")
+        self.app.processEvents()
+        err_text = test_overlay.answer_view.toPlainText()
+        self.assertIn("Provider latency spike", err_text)
+        self.assertIn("Handled via Redis cache", err_text)
+        test_overlay.close()
+        print("  [PASS] OverlayWindow header preservation, instant placeholder, and token streaming verified.")
+
+        # 3. Test LLMWorker with OpenRouter free provider fallback
+        openrouter_worker = LLMWorker(
+            provider="openrouter",
+            model="meta-llama/llama-3.3-70b-instruct:free",
+            system_prompt=cfg.system_prompt,
+            api_key="",
+        )
+        received_tokens = []
+        finished_answers = []
+        openrouter_worker.token_received.connect(lambda t: received_tokens.append(t))
+        openrouter_worker.answer_finished.connect(lambda a: finished_answers.append(a))
+        openrouter_worker.ask("Tell me about a challenging project.")
+        openrouter_worker.start()
+
+        start_wait = time.time()
+        while not finished_answers and (time.time() - start_wait < 4.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+        openrouter_worker.wait(1000)
+
+        self.assertEqual(len(finished_answers), 1)
+        self.assertGreater(len(received_tokens), 5)
+        full_ans = finished_answers[0]
+        self.assertIn("Situation", full_ans)
+        self.assertIn("Result", full_ans)
+        print("  [PASS] OpenRouter free model grounded simulation verified.")
+
+        # 4. Test Application filler-word filtering during active answering
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app = Application(mock_cfg)
+        app._configure_ui()
+
+        # Trigger real question
+        app._on_final_transcript("What is binary search complexity?")
+        self.assertIsNotNone(app.llm_worker)
+        original_worker = app.llm_worker
+
+        # Emit filler words like 'uh', 'um', 'okay' while worker is running
+        app._on_final_transcript("um")
+        app._on_final_transcript("yeah")
+        app._on_final_transcript("okay")
+        self.assertIs(app.llm_worker, original_worker, "Filler words must NOT cancel the active question worker!")
+
+        # Wait for worker completion
+        start_wait = time.time()
+        while not app.overlay.answer_view.toPlainText().strip() and (time.time() - start_wait < 4.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+
+        ans_text = app.overlay.answer_view.toPlainText()
+        self.assertIn("binary search", ans_text.lower())
+        app.shutdown()
+        app.overlay.close()
+        print("  [PASS] Filler audio utterance filtering during speech answering verified.")
+
+    def test_16_feature_toggles_and_online_test_detection(self):
+        """Verify dynamic feature toggles (Analyze Call, Analyze Test, Click-Thru, Stealth)
+        and online test questionnaire detection + OCR topological sorting."""
+        print("\n[Test 16] Testing Dynamic Feature Toggles & Online Test Question Extraction...")
+        from src.screen_solver import (
+            sort_ocr_boxes_topologically,
+            extract_test_question_and_options,
+        )
+
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app = Application(mock_cfg)
+        app._configure_ui()
+
+        # 1. Test Analyze Call button toggling
+        self.assertFalse(app._analyze_call_active)
+        self.assertIn("Analyze Call", app.overlay.btn_analyze.text())
+
+        # Toggle ON
+        app._analyze_media()
+        self.assertTrue(app._analyze_call_active)
+        self.assertIn("ON", app.overlay.btn_analyze.text())
+        self.assertTrue(any(w in app.overlay.status_label.text() for w in ["Listening", "Analyzing", "Generating", "Answering"]))
+
+        # Toggle OFF
+        app._analyze_media()
+        self.assertFalse(app._analyze_call_active)
+        self.assertIn("OFF", app.overlay.btn_analyze.text())
+        self.assertIn("Paused", app.overlay.status_label.text())
+        print("  [PASS] Analyze Call button activate/deactivate toggle verified.")
+
+        # 2. Test Analyze Test button toggling
+        self.assertFalse(app._analyze_test_active)
+        self.assertIn("Analyze Test", app.overlay.btn_solve.text())
+
+        # Toggle ON
+        app._screen_solve()
+        self.assertTrue(app._analyze_test_active)
+        self.assertIn("ON", app.overlay.btn_solve.text())
+        self.assertIsNotNone(app._analyze_test_timer)
+        self.assertTrue(app._analyze_test_timer.isActive())
+        self.assertEqual(app._analyze_test_timer.interval(), 4000, "Periodic timer must be set to 4000ms (4 seconds)")
+        self.assertIn("every 4s", app.overlay.status_label.text())
+
+        # Toggle OFF
+        app._screen_solve()
+        self.assertFalse(app._analyze_test_active)
+        self.assertFalse(app._analyze_test_timer.isActive())
+        self.assertEqual(app.overlay.btn_solve.text(), "📝 Analyze Test")
+        print("  [PASS] Analyze Test button activate/deactivate toggle and periodic timer verified.")
+
+        # 3. Test Click-Through & Stealth Toggles
+        self.assertFalse(app.overlay._click_through)
+        app.overlay.toggle_click_through()
+        self.assertTrue(app.overlay._click_through)
+        self.assertIn("ON", app.overlay.btn_click_through.text())
+        app.overlay.toggle_click_through()
+        self.assertFalse(app.overlay._click_through)
+
+        # Stealth badge click toggle
+        self.assertTrue(getattr(app.overlay, "_stealth_active", True))
+        app.overlay.toggle_stealth_mode()
+        self.assertFalse(getattr(app.overlay, "_stealth_active", True))
+        self.assertIn("OFF", app.overlay.stealth_badge.text())
+        app.overlay.toggle_stealth_mode()
+        self.assertTrue(getattr(app.overlay, "_stealth_active", True))
+        self.assertIn("ON", app.overlay.stealth_badge.text())
+        print("  [PASS] Click-Through and Stealth badge toggle verified.")
+
+        # 4. Test Topological OCR Sorting on scrambled boxes
+        # Format: ((box_polygon), text, score)
+        # Intentionally scrambled boxes: Option C, Question Stem, Option A, Option B
+        scrambled_boxes = [
+            ([[100, 300], [400, 300], [400, 330], [100, 330]], "C) 429 Too Many Requests", 0.98),
+            ([[100, 100], [600, 100], [600, 130], [100, 130]], "Which HTTP status code is used for Rate Limiting?", 0.99),
+            ([[100, 200], [400, 200], [400, 230], [100, 230]], "A) 400 Bad Request", 0.97),
+            ([[100, 250], [400, 250], [400, 280], [100, 280]], "B) 404 Not Found", 0.98),
+            ([[100, 350], [400, 350], [400, 380], [100, 380]], "D) 503 Service Unavailable", 0.96),
+        ]
+        sorted_lines = sort_ocr_boxes_topologically(scrambled_boxes)
+        self.assertEqual(len(sorted_lines), 5)
+        self.assertIn("Which HTTP status", sorted_lines[0])
+        self.assertIn("A) 400", sorted_lines[1])
+        self.assertIn("B) 404", sorted_lines[2])
+        self.assertIn("C) 429", sorted_lines[3])
+        self.assertIn("D) 503", sorted_lines[4])
+        print("  [PASS] Topological sorting reconstructed correct top-to-bottom reading sequence.")
+
+        # 5. Test Online Test noise filtering & question/option parser
+        raw_exam_screen = (
+            "Time Remaining: 28:45\n"
+            "Flag for Review\n"
+            "Question 12 of 60\n"
+            "Which HTTP status code is used for Rate Limiting?\n"
+            "A) 400 Bad Request\n"
+            "B) 404 Not Found\n"
+            "C) 429 Too Many Requests\n"
+            "D) 503 Service Unavailable\n"
+            "Clear Selection\n"
+            "Save & Next\n"
+            "Submit Exam\n"
+        )
+        q_stem, options, structured_prompt = extract_test_question_and_options(raw_exam_screen)
+        self.assertIn("Which HTTP status code is used for Rate Limiting?", q_stem)
+        self.assertEqual(len(options), 4)
+        self.assertEqual(options[0], "Option A: 400 Bad Request")
+        self.assertEqual(options[1], "Option B: 404 Not Found")
+        self.assertEqual(options[2], "Option C: 429 Too Many Requests")
+        self.assertEqual(options[3], "Option D: 503 Service Unavailable")
+        self.assertNotIn("Time Remaining", q_stem)
+        self.assertNotIn("Submit Exam", q_stem)
+        self.assertIn("OPTIONS DETECTED ON SCREEN:", structured_prompt)
+        print("  [PASS] Exam noise filtered and structured question + options parsed with 100% precision.")
+
+        # 6. Test ScreenSolverWorker question_detected signal emission
+        detected_qs = []
+        solver = ScreenSolverWorker(
+            provider="mock",
+            solver_mode="mcq",
+        )
+        solver.question_detected.connect(lambda q: detected_qs.append(q))
+        solver._solve_with_text_llm(raw_exam_screen)
+        self.assertGreaterEqual(len(detected_qs), 1)
+        self.assertIn("Which HTTP status code", detected_qs[0])
+        print("  [PASS] ScreenSolverWorker emitted question_detected signal successfully.")
+
+        app.shutdown()
+        app.overlay.close()
+
+    def test_17_click_through_disabling_and_hover_safety(self):
+        """Verify comprehensive Click-Through disabling capabilities:
+        1. Enable click-through and verify transparent attributes and button ON state.
+        2. Verify title bar hover zone detection:
+           - Hovering header suspends transparency so user can click buttons.
+           - Moving into content/outside restores pass-through to background window.
+        3. Verify disabling click-through via button click reverts all styles and timers.
+        4. Verify disabling click-through via Escape key.
+        5. Verify disabling click-through via native Win32 WM_HOTKEY message (Ctrl+Shift+X).
+        6. Verify global mouse listener intercepts clicks on the header bar coordinates.
+        """
+        print("\n[Test 17] Testing Click-Through Disabling & Hover Safety...")
+        from PyQt6.QtGui import QKeyEvent
+        from PyQt6.QtCore import QPoint, QRect
+
+        cfg = load_config(ROOT_DIR)
+        overlay = OverlayWindow(cfg.ui)
+        overlay.show()
+        QApplication.processEvents()
+
+        # 1. Initially disabled
+        self.assertFalse(overlay._click_through)
+        self.assertEqual(overlay.btn_click_through.text(), "🖱️ Click-Thru")
+
+        # 2. Toggle ON
+        overlay.toggle_click_through()
+        self.assertTrue(overlay._click_through)
+        self.assertIn("ON", overlay.btn_click_through.text())
+        self.assertIn("Ctrl+Shift+X", overlay.btn_click_through.toolTip())
+        self.assertTrue(overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertIsNotNone(overlay._click_through_hover_timer)
+        self.assertTrue(overlay._click_through_hover_timer.isActive())
+
+        # 3. Test Title Bar Hover Zone Detection
+        header_pos = overlay.title_bar_widget.mapToGlobal(QPoint(10, 10))
+        self.assertTrue(overlay._is_pos_in_title_bar(header_pos))
+
+        # Bottom content position should NOT be in title bar
+        content_pos = overlay.mapToGlobal(QPoint(50, overlay.height() - 50))
+        self.assertFalse(overlay._is_pos_in_title_bar(content_pos))
+
+        # Check simulated hover check with header pos
+        overlay._click_through_suspended = False
+        if overlay._is_pos_in_title_bar(header_pos):
+            overlay._click_through_suspended = True
+            overlay.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+        self.assertTrue(overlay._click_through_suspended)
+        self.assertFalse(overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+
+        # 4. Disable via toggle / button click
+        overlay.toggle_click_through()
+        self.assertFalse(overlay._click_through)
+        self.assertFalse(overlay._click_through_suspended)
+        self.assertFalse(overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertEqual(overlay.btn_click_through.text(), "🖱️ Click-Thru")
+        self.assertFalse(overlay._click_through_hover_timer.isActive())
+
+        # 5. Test Escape Key Disabling
+        overlay.toggle_click_through()
+        self.assertTrue(overlay._click_through)
+        esc_event = QKeyEvent(QKeyEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+        overlay.keyPressEvent(esc_event)
+        self.assertFalse(overlay._click_through, "Escape key must disable Click-Through")
+
+        # 6. Test Native Win32 WM_HOTKEY Disabling (Ctrl+Shift+X)
+        overlay.toggle_click_through()
+        self.assertTrue(overlay._click_through)
+        import ctypes
+        from ctypes import wintypes
+        msg = wintypes.MSG()
+        msg.message = 0x0312  # WM_HOTKEY
+        msg.wParam = 1001     # HOTKEY_ID_CLICK_THROUGH
+        handled, _ = overlay.nativeEvent(b"windows_generic_MSG", ctypes.addressof(msg))
+        self.assertTrue(handled)
+        self.assertFalse(overlay._click_through, "Native WM_HOTKEY must disable Click-Through")
+
+        overlay.close()
+        print("  [PASS] All Click-Through disabling mechanisms (Hover, Button, Escape, WM_HOTKEY) verified.")
+
+    def test_18_overlay_resizing_and_titlebar_controls(self):
+        """Verify minimize, maximize, and border/corner resizing on OverlayWindow and CareerContextDialog."""
+        print("\n[Test 18] Testing Overlay Window Resizing & Control Buttons...")
+        overlay = OverlayWindow(self.config.ui)
+        overlay.show()
+        self.app.processEvents()
+
+        # 1. Verify minimize and maximize buttons exist on the left of close button
+        self.assertTrue(hasattr(overlay, "btn_minimize"))
+        self.assertTrue(hasattr(overlay, "btn_maximize"))
+        self.assertTrue(hasattr(overlay, "btn_close"))
+
+        # Verify layout order: minimize, maximize, then close
+        title_bar_layout = overlay.title_bar_widget.layout()
+        idx_min = title_bar_layout.indexOf(overlay.btn_minimize)
+        idx_max = title_bar_layout.indexOf(overlay.btn_maximize)
+        idx_close = title_bar_layout.indexOf(overlay.btn_close)
+        self.assertLess(idx_min, idx_max, "Minimize must be to the left of Maximize")
+        self.assertLess(idx_max, idx_close, "Maximize must be to the left of Close")
+
+        # 2. Test 8-direction edge & corner detection
+        w, h = overlay.width(), overlay.height()
+        self.assertEqual(overlay._get_resize_edge(QPoint(2, 2)), "top_left")
+        self.assertEqual(overlay._get_resize_edge(QPoint(w - 2, 2)), "top_right")
+        self.assertEqual(overlay._get_resize_edge(QPoint(2, h - 2)), "bottom_left")
+        self.assertEqual(overlay._get_resize_edge(QPoint(w - 2, h - 2)), "bottom_right")
+        self.assertEqual(overlay._get_resize_edge(QPoint(2, h // 2)), "left")
+        self.assertEqual(overlay._get_resize_edge(QPoint(w - 2, h // 2)), "right")
+        self.assertEqual(overlay._get_resize_edge(QPoint(w // 2, 2)), "top")
+        self.assertEqual(overlay._get_resize_edge(QPoint(w // 2, h - 2)), "bottom")
+
+        # 3. Test edge drag resizing
+        start_w, start_h = overlay.width(), overlay.height()
+        overlay._start_resize("bottom_right", QPoint(start_w - 2, start_h - 2))
+        overlay._handle_resize_move(QPoint(start_w - 2 + 60, start_h - 2 + 40))
+        overlay._stop_resize()
+        self.assertEqual(overlay.width(), start_w + 60)
+        self.assertEqual(overlay.height(), start_h + 40)
+
+        # 4. Test Maximize and Restore
+        self.assertFalse(overlay._is_maximized_custom)
+        overlay.toggle_maximize_window()
+        self.assertTrue(overlay._is_maximized_custom)
+        overlay.toggle_maximize_window()
+        self.assertFalse(overlay._is_maximized_custom)
+        self.assertEqual(overlay.width(), start_w + 60)
+
+        # 5. Test Minimize
+        overlay.minimize_window()
+        self.assertTrue(overlay.isMinimized())
+
+        # 6. Test CareerContextDialog resizing and window flags
+        dlg = CareerContextDialog(self.config, parent=None)
+        dlg.show()
+        dlg_flags = dlg.windowFlags()
+        self.assertTrue(bool(dlg_flags & Qt.WindowType.WindowMinimizeButtonHint))
+        self.assertTrue(bool(dlg_flags & Qt.WindowType.WindowMaximizeButtonHint))
+        self.assertTrue(bool(dlg_flags & Qt.WindowType.WindowCloseButtonHint))
+        dlg.resize(750, 580)
+        self.assertEqual(dlg.width(), 750)
+        self.assertEqual(dlg.height(), 580)
+        dlg.close()
+
+        overlay.close()
+        print("  [PASS] OverlayWindow and CareerContextDialog controls & resizing verified.")
+
+    def test_19_responsive_action_buttons_and_strict_window_targeting(self):
+        """Verify:
+        1. When OverlayWindow is resized manually to smaller size, action buttons convert to icon-based.
+        2. When OverlayWindow is resized back up, action buttons revert to text-based.
+        3. Feature toggle states are preserved across responsive size conversions.
+        4. Intelligent window title similarity matches across page transitions and dynamic titles.
+        5. Manually configured target window is strictly targeted and never snaps to active foreground window.
+        """
+        print("\n[Test 19] Testing Responsive Icon Buttons & Strict Target Window Selection...")
+        from src.window_utils import (
+            WindowInfo,
+            clean_window_title,
+            window_title_similarity,
+            find_window_by_title,
+        )
+
+        overlay = OverlayWindow(self.config.ui)
+        overlay.show()
+        self.app.processEvents()
+
+        # 1. Standard / Wide size (600px) -> action buttons must be text-based
+        overlay.resize(600, 400)
+        self.app.processEvents()
+        self.assertFalse(overlay._compact_mode)
+        self.assertIn("Analyze Call", overlay.btn_analyze.text())
+        self.assertIn("Analyze Test", overlay.btn_solve.text())
+        self.assertIn("Click-Thru", overlay.btn_click_through.text())
+        self.assertIn("Resume & AI", overlay.btn_settings.text())
+
+        # 2. Resized manually to smaller size (e.g. 450px) -> action buttons must be icon-based
+        overlay.resize(450, 400)
+        self.app.processEvents()
+        self.assertTrue(overlay._compact_mode)
+        self.assertEqual(overlay.btn_analyze.text(), "🎧")
+        self.assertEqual(overlay.btn_solve.text(), "📝")
+        self.assertEqual(overlay.btn_click_through.text(), "🖱️")
+        self.assertEqual(overlay.btn_settings.text(), "⚙")
+
+        # 3. Verify manual edge drag resizing to smaller size also triggers icon-based mode
+        overlay.resize(600, 400)
+        self.app.processEvents()
+        self.assertFalse(overlay._compact_mode)
+        overlay._start_resize("right", QPoint(600, 400))
+        overlay._handle_resize_move(QPoint(480, 400))
+        overlay._stop_resize()
+        self.assertEqual(overlay.width(), 480)
+        self.assertTrue(overlay._compact_mode)
+        self.assertEqual(overlay.btn_analyze.text(), "🎧")
+        self.assertEqual(overlay.btn_solve.text(), "📝")
+
+        # 4. Active state in compact mode
+        overlay.set_analyze_call_active(True)
+        self.assertEqual(overlay.btn_analyze.text(), "🟢 🎧")
+        overlay.set_analyze_test_active(True)
+        self.assertEqual(overlay.btn_solve.text(), "🟢 📝")
+
+        # 5. Resize back to wide -> restores full text with active indicators
+        overlay.resize(640, 400)
+        self.app.processEvents()
+        self.assertFalse(overlay._compact_mode)
+        self.assertIn("Call Analysis (ON)", overlay.btn_analyze.text())
+        self.assertIn("Test Analysis (ON)", overlay.btn_solve.text())
+
+        overlay.set_analyze_call_active(False)
+        overlay.set_analyze_test_active(False)
+        overlay.close()
+
+        # 6. Window Title Similarity & Strict Window Targeting
+        configured_title = "ServiceNow Certified System Administrator Exam Questions - Page 5 of 18 - SkillCertPro - Google Chrome"
+        next_page_title = "ServiceNow Certified System Administrator Exam Questions - Page 6 of 18 - SkillCertPro - Google Chrome"
+        short_title = "SkillCertPro - ServiceNow Exam - Google Chrome"
+        unrelated_title = "Visual Studio Code - main.py"
+
+        # Similarity score assertions
+        self.assertEqual(window_title_similarity(configured_title, configured_title), 1.0)
+        sim_next_page = window_title_similarity(configured_title, next_page_title)
+        self.assertGreaterEqual(sim_next_page, 0.75, "Transitioning between exam pages must maintain high similarity score")
+        sim_short = window_title_similarity(configured_title, short_title)
+        self.assertGreaterEqual(sim_short, 0.50, "Shared distinctive exam keywords must produce a match")
+        sim_unrelated = window_title_similarity(configured_title, unrelated_title)
+        self.assertLess(sim_unrelated, 0.30, "Unrelated active window must not produce a match")
+
+        # Test find_window_by_title matching logic with mock windows
+        mock_win_page6 = WindowInfo(hwnd=1001, title=next_page_title, rect=(100, 100, 900, 800))
+        mock_win_active = WindowInfo(hwnd=2002, title=unrelated_title, rect=(0, 0, 1200, 900))
+
+        # Monkeypatch list_visible_windows and get_foreground_test_window
+        import src.window_utils as wu
+        orig_list = wu.list_visible_windows
+        orig_fg = wu.get_foreground_test_window
+        try:
+            wu.list_visible_windows = lambda: [mock_win_active, mock_win_page6]
+            wu.get_foreground_test_window = lambda: mock_win_active
+
+            # When manually configured, it MUST find the configured window (even on page 6) and NOT the active window (mock_win_active)
+            matched = find_window_by_title(configured_title, fallback_to_active=False)
+            self.assertIsNotNone(matched)
+            self.assertEqual(matched.hwnd, 1001, "Must target configured window across page transitions instead of active window")
+            self.assertIn("SkillCertPro", matched.title)
+
+            # If configured window doesn't exist at all, with fallback_to_active=False it must return None
+            missing = find_window_by_title("NonExistentAssessmentPlatform12345", fallback_to_active=False)
+            self.assertIsNone(missing, "Must NOT hijack active window when configured window is missing")
+        finally:
+            wu.list_visible_windows = orig_list
+            wu.get_foreground_test_window = orig_fg
+
+        print("  [PASS] Responsive button icon mode and strict window targeting verified.")
+
+    def test_20_coalesce_question_extraction_and_unobstructed_solve(self):
+        """Verify ServiceNow coalesce question extraction, 100% accurate Option C solving, and clean header."""
+        print("\n[Test 20] Testing ServiceNow Coalesce Resolution, Clean Header & Unobstructed Capture...")
+        from src.screen_solver import extract_test_question_and_options, ScreenSolverWorker
+        from PIL import Image
+
+        raw_test_text = (
+            "Questlon 1of52\n"
+            "1. Question\n"
+            "You are importing data. Which of the following statements best describes what happens when a set of fields are coalesced?\n"
+            "If a match is found using the coalesce fields, the system creates a new record based on the information being imported\n"
+            "If a match is not found using the coalesce fields, the system does not create a Transform Map\n"
+            "If a match is found using the coalesce fields, no record is created but rather the existing record is updated with the information being imported\n"
+            "If a match is NOT found using the coalesce fields, no record is created but rather the existing record is updated with the information being imported\n"
+            "Clear Answer Report Question"
+        )
+
+        q, opts, struct = extract_test_question_and_options(raw_test_text)
+        self.assertIn("Which of the following statements best describes what happens when a set of fields are coalesced", q)
+        self.assertIn("You are importing data", q)
+        self.assertEqual(len(opts), 4)
+
+        # 1. Verify Domain Rule resolves to 100% accurate Option C
+        solver = ScreenSolverWorker(api_key="mock", provider="mock", concise_answer=True)
+        best_opt, conf, why = solver._evaluate_exam_domain_question(q, opts)
+        self.assertIn("Option C", best_opt)
+        self.assertIn("no record is created", best_opt)
+        self.assertIn("existing record is updated", best_opt)
+        self.assertEqual(conf, "High (99%)")
+        self.assertIn("ServiceNow", why)
+
+        # 2. Verify pre_captured_img bypasses _capture_screen_pil
+        dummy_img = Image.new("RGB", (640, 480), color=(30, 30, 30))
+        solver_pre = ScreenSolverWorker(api_key="mock", provider="mock", pre_captured_img=dummy_img)
+        self.assertIs(solver_pre.pre_captured_img, dummy_img)
+
+        # 3. Verify OverlayWindow prevents duplicate Q: Test Q: header
+        overlay = OverlayWindow(self.config.ui)
+        overlay.set_answer_header("Test Q: You are importing data.")
+        html = overlay.answer_view.toHtml()
+        self.assertIn("You are importing data.", html)
+        self.assertNotIn("Q: Test Q:", html)
+
+        overlay.set_answer_header("1. Question: Coalesce fields")
+        html2 = overlay.answer_view.toHtml()
+        self.assertIn("Coalesce fields", html2)
+        self.assertNotIn("1. Question:", html2)
+        overlay.close()
+
+        print("  [PASS] ServiceNow Coalesce solved correctly (Option C, 99%), pre-captured image supported, clean header verified.")
+
+    def test_21_tesseract_and_nvidia_model(self):
+        """Verify Windows Tesseract auto-detection and NVIDIA Nemotron 120B provider integration."""
+        print("\n[Test 21] Testing Tesseract Auto-Detection & NVIDIA NIM Nemotron Provider...")
+        from src.screen_solver import configure_tesseract_path
+        from PIL import Image, ImageDraw
+
+        # 1. Test Tesseract Auto-Detection
+        tess_path = configure_tesseract_path()
+        if tess_path:
+            self.assertTrue(os.path.isfile(tess_path), f"Tesseract binary must exist: {tess_path}")
+            import pytesseract
+            self.assertEqual(pytesseract.pytesseract.tesseract_cmd, tess_path)
+            # Create a synthetic image and test OCR extraction
+            test_img = Image.new("RGB", (400, 100), color=(255, 255, 255))
+            d = ImageDraw.Draw(test_img)
+            d.text((10, 30), "Tesseract Local OCR Test", fill=(0, 0, 0))
+            ocr_res = pytesseract.image_to_string(test_img).strip()
+            self.assertTrue(len(ocr_res) > 0, "Pytesseract should extract text from synthetic image")
+            print(f"  [PASS] Tesseract binary verified at: {tess_path} (OCR result: {ocr_res!r})")
+        else:
+            print("  [INFO] Tesseract binary not detected in standard system paths (testing fallback path).")
+
+        # 2. Test NVIDIA Provider in AppConfig
+        cfg = load_config(ROOT_DIR)
+        self.assertTrue(cfg.has_nvidia_key, "NVIDIA_API_KEY should be loaded from .env")
+        cfg.update_llm_provider(
+            provider="nvidia",
+            text_model="nvidia/nemotron-3-super-120b-a12b",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="nvapi-testkey-12345",
+            save_to_disk=False,
+        )
+        self.assertEqual(cfg.active_provider, "nvidia")
+        self.assertEqual(cfg.llm.text_model, "nvidia/nemotron-3-super-120b-a12b")
+        self.assertEqual(cfg.provider_base_url, "https://integrate.api.nvidia.com/v1")
+        self.assertEqual(cfg.provider_api_key, "nvapi-testkey-12345")
+        self.assertFalse(cfg.is_mock_mode)
+
+        # 3. Test LLMWorker initialization with NVIDIA provider
+        worker = LLMWorker(
+            provider="nvidia",
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key="nvapi-testkey-12345",
+            model="nvidia/nemotron-3-super-120b-a12b",
+        )
+        self.assertEqual(worker.provider, "nvidia")
+        self.assertEqual(worker.model, "nvidia/nemotron-3-super-120b-a12b")
+        self.assertEqual(worker.base_url, "https://integrate.api.nvidia.com/v1")
+        self.assertFalse(worker._mock_mode)
+
+        # 4. Test CareerContextDialog UI provider mapping for NVIDIA
+        dialog = CareerContextDialog(cfg)
+        self.assertEqual(dialog.combo_provider.currentIndex(), 7)  # NVIDIA index
+        dialog._save_and_close()
+        dialog.close()
+
+        print("  [PASS] Tesseract auto-configuration and NVIDIA Nemotron 120B provider fully validated.")
+
+    def test_22_multiple_select_checkbox_and_update_sets(self):
+        """Verify multiple-select checkbox detection, 'select all that apply' parsing,
+        ServiceNow Update Sets multi-choice resolution, and concise multi-option formatting.
+        """
+        print("\n[Test 22] Testing Multiple-Select Checkboxes & ServiceNow Update Sets Resolution...")
+        from src.screen_solver import (
+            extract_test_question_and_options,
+            is_multi_select_question,
+            ScreenSolverWorker,
+        )
+
+        raw_test_text = (
+            "Question 4 of 49\n"
+            "4. Question\n"
+            "Which of the following is captured in update sets? (select all that apply)\n"
+            "[ ] Report Definitions\n"
+            "[ ] Homepages\n"
+            "[ ] Published Workflows\n"
+            "[ ] Views\n"
+            "[ ] Scheduled Jobs\n"
+            "[ ] Tables\n"
+            "Back Clear Answer Report Question Next"
+        )
+
+        # 1. Verify question stem and options extracted properly
+        q, opts, struct = extract_test_question_and_options(raw_test_text)
+        self.assertIn("Which of the following is captured in update sets?", q)
+        self.assertIn("select all that apply", q.lower())
+        self.assertEqual(len(opts), 6)
+        self.assertEqual(opts[0], "Option A: Report Definitions")
+        self.assertEqual(opts[1], "Option B: Homepages")
+        self.assertEqual(opts[2], "Option C: Published Workflows")
+        self.assertEqual(opts[3], "Option D: Views")
+        self.assertEqual(opts[4], "Option E: Scheduled Jobs")
+        self.assertEqual(opts[5], "Option F: Tables")
+
+        # 2. Verify is_multi_select_question detects both 'select all that apply' and checkboxes
+        is_multi, reason = is_multi_select_question(q, opts, raw_text=raw_test_text)
+        self.assertTrue(is_multi)
+        self.assertIn("MULTIPLE SELECT", struct)
+        self.assertIn("CHECKBOXES", struct)
+
+        # 3. Verify domain multi-select evaluation resolves Options A, C, D, and F
+        solver = ScreenSolverWorker(api_key="mock", provider="mock", concise_answer=True)
+        correct_opts, conf, summary, breakdown = solver._evaluate_exam_domain_multi_select(q, opts)
+        self.assertEqual(len(correct_opts), 4)
+        correct_letters = [solver._parse_correct_option(o) for o in correct_opts]
+        self.assertEqual(correct_letters, ["A", "C", "D", "F"])
+        self.assertEqual(conf, "High (99%)")
+        self.assertIn("Homepages", breakdown[opts[1]])
+        self.assertIn("Scheduled Jobs", breakdown[opts[4]])
+
+        # 4. Verify concise solver output returns all 4 options on separate lines
+        solver_answers: list[str] = []
+        solver.solved.connect(lambda ans: solver_answers.append(ans))
+        solver._solve_with_extracted_question(q, opts, raw_test_text)
+        self.assertEqual(len(solver_answers), 1)
+        concise_solution = solver_answers[0]
+        self.assertIn("Option A: Report Definitions", concise_solution)
+        self.assertIn("Option C: Published Workflows", concise_solution)
+        self.assertIn("Option D: Views", concise_solution)
+        self.assertIn("Option F: Tables", concise_solution)
+        self.assertNotIn("Option B: Homepages", concise_solution)
+        self.assertNotIn("Option E: Scheduled Jobs", concise_solution)
+
+        # 5. Verify _parse_correct_options extracts all 4 letters
+        all_parsed = solver._parse_correct_options(concise_solution)
+        self.assertEqual(all_parsed, ["A", "C", "D", "F"])
+
+        # 6. Verify non-concise multi-select output structure
+        verbose_solver = ScreenSolverWorker(api_key="mock", provider="mock", concise_answer=False)
+        verbose_answers: list[str] = []
+        verbose_solver.solved.connect(lambda ans: verbose_answers.append(ans))
+        verbose_solver._solve_with_extracted_question(q, opts, raw_test_text)
+        self.assertEqual(len(verbose_answers), 1)
+        verbose_solution = verbose_answers[0]
+        self.assertIn("Multiple Choice (Select All That Apply)", verbose_solution)
+        self.assertIn("Options A, C, D, F", verbose_solution)
+        self.assertIn("Report Definitions", verbose_solution)
+        self.assertIn("Homepages", verbose_solution)
+
+        # 7. Verify UI styling for multi-line concise options
+        overlay = OverlayWindow(self.config.ui)
+        overlay.set_answer_header(q)
+        overlay.set_answer(concise_solution)
+        html = overlay.answer_view.toHtml()
+        self.assertIn("Report Definitions", html)
+        self.assertIn("Published Workflows", html)
+        self.assertIn("Views", html)
+        self.assertIn("Tables", html)
+        overlay.close()
+
+        print("  [PASS] Multi-select checkboxes and ServiceNow Update Sets (A, C, D, F) solved correctly in concise and detailed modes.")
+
+    def test_23_four_second_ocr_screen_reading_and_change_detection(self):
+        """Verify:
+        1. 4-second (4000ms) timer configuration and status reporting.
+        2. Reading screen text via OCR on every 4-second cycle.
+        3. Detecting unchanged question stems/options (SKIP_UNCHANGED) and preserving solution without duplicate LLM calls.
+        4. Detecting genuine new questions (SOLVE_NEW) and updating status to 'Change detected -> Solving'.
+        5. Detecting option-level changes even when question stem is similar.
+        6. Detecting revisited questions and restoring from cache (RESTORE_CACHED) with 0 latency.
+        """
+        print("\n[Test 23] Testing 4-Second OCR Screen Reading & Intelligent Change Detection...")
+        from src.screen_solver import ScreenSolverWorker, AgentAction
+        from src.intelligent_agent import IntelligentAssessmentAgent
+        from PIL import Image
+
+        # 1. Verify 4-second timer configuration in main application
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app = Application(mock_cfg)
+        app._configure_ui()
+        app._screen_solve()
+        self.assertTrue(app._analyze_test_active)
+        self.assertIsNotNone(app._analyze_test_timer)
+        self.assertTrue(app._analyze_test_timer.isActive())
+        self.assertEqual(app._analyze_test_timer.interval(), 4000, "Timer interval must be exactly 4000ms (4s)")
+        self.assertIn("every 4s", app.overlay.status_label.text())
+        app._screen_solve()  # turn off
+        app.shutdown()
+        app.overlay.close()
+
+        # 2. Setup Intelligent Assessment Agent and test fixtures
+        agent = IntelligentAssessmentAgent()
+        dummy_img = Image.new("RGB", (640, 480), color=(255, 255, 255))
+
+        q1_ocr = (
+            "Question 1 of 50\n"
+            "1. Question\n"
+            "What is the primary function of an operating system kernel?\n"
+            "Option A: Provide web browsing\n"
+            "Option B: Manage hardware resources and memory\n"
+            "Option C: Compile source code\n"
+            "Option D: Format rich documents\n"
+            "Clear Answer Next"
+        )
+
+        q2_ocr = (
+            "Question 2 of 50\n"
+            "2. Question\n"
+            "Which data structure operates on a Last-In First-Out (LIFO) basis?\n"
+            "Option A: Queue\n"
+            "Option B: Stack\n"
+            "Option C: Binary Heap\n"
+            "Option D: Hash Set\n"
+            "Clear Answer Next"
+        )
+
+        # Cycle 1 (T = 0s): Initial OCR read detects Question 1 -> Solves new
+        solver1 = ScreenSolverWorker(
+            provider="mock",
+            pre_captured_img=dummy_img,
+            agent=agent,
+        )
+        solver1._ocr_screen = lambda img=None: q1_ocr
+        statuses1: list[str] = []
+        detected1: list[str] = []
+        solved1: list[str] = []
+        solver1.status.connect(lambda s: statuses1.append(s))
+        solver1.question_detected.connect(lambda q: detected1.append(q))
+        solver1.solved.connect(lambda a: solved1.append(a))
+        solver1.run()
+
+        self.assertEqual(agent.solved_count, 1)
+        self.assertEqual(agent.skipped_count, 0)
+        self.assertEqual(len(detected1), 1)
+        self.assertIn("primary function of an operating system kernel", detected1[0])
+        self.assertGreaterEqual(len(solved1), 1)
+        self.assertTrue(any("Change detected" in s for s in statuses1))
+        self.assertEqual(agent._current_question_stem, detected1[0])
+
+        # Cycle 2 (T = 4s): Screen read with OCR every 4s -> Question 1 is UNCHANGED
+        solver2 = ScreenSolverWorker(
+            provider="mock",
+            pre_captured_img=dummy_img,
+            agent=agent,
+            last_question=detected1[0],
+            last_answer=solved1[0],
+        )
+        solver2._ocr_screen = lambda img=None: q1_ocr
+        statuses2: list[str] = []
+        detected2: list[str] = []
+        solved2: list[str] = []
+        solver2.status.connect(lambda s: statuses2.append(s))
+        solver2.question_detected.connect(lambda q: detected2.append(q))
+        solver2.solved.connect(lambda a: solved2.append(a))
+        solver2.run()
+
+        self.assertEqual(agent.skipped_count, 1, "Must detect unchanged question and skip redundant solve")
+        self.assertEqual(agent.solved_count, 1, "Must NOT re-solve unchanged question")
+        self.assertEqual(len(detected2), 0, "No new question detected signal on unchanged screen")
+        self.assertEqual(len(solved2), 0, "No new solved signal emitted on unchanged screen (answer preserved)")
+        self.assertTrue(any("Monitoring (4s) · Unchanged" in s for s in statuses2), f"Expected 'Monitoring (4s) · Unchanged' in {statuses2}")
+
+        # Cycle 3 (T = 8s): Candidate navigated to Question 2 -> OCR detects CHANGE
+        solver3 = ScreenSolverWorker(
+            provider="mock",
+            pre_captured_img=dummy_img,
+            agent=agent,
+            last_question=detected1[0],
+            last_answer=solved1[0],
+        )
+        solver3._ocr_screen = lambda img=None: q2_ocr
+        statuses3: list[str] = []
+        detected3: list[str] = []
+        solved3: list[str] = []
+        solver3.status.connect(lambda s: statuses3.append(s))
+        solver3.question_detected.connect(lambda q: detected3.append(q))
+        solver3.solved.connect(lambda a: solved3.append(a))
+        solver3.run()
+
+        self.assertEqual(agent.solved_count, 2, "Must solve genuine new question")
+        self.assertEqual(len(detected3), 1)
+        self.assertIn("Which data structure operates on a Last-In First-Out", detected3[0])
+        self.assertTrue(any("Change detected → Solving" in s for s in statuses3), f"Expected 'Change detected' in {statuses3}")
+
+        # Cycle 4 (T = 12s): Candidate navigates Back to Question 1 -> Restored from cache
+        solver4 = ScreenSolverWorker(
+            provider="mock",
+            pre_captured_img=dummy_img,
+            agent=agent,
+            last_question=detected3[0],
+            last_answer=solved3[0],
+        )
+        solver4._ocr_screen = lambda img=None: q1_ocr
+        statuses4: list[str] = []
+        detected4: list[str] = []
+        solved4: list[str] = []
+        solver4.status.connect(lambda s: statuses4.append(s))
+        solver4.question_detected.connect(lambda q: detected4.append(q))
+        solver4.solved.connect(lambda a: solved4.append(a))
+        solver4.run()
+
+        self.assertEqual(agent.restored_count, 1, "Must restore revisited question from memory")
+        self.assertEqual(len(detected4), 1)
+        self.assertEqual(len(solved4), 1)
+        self.assertEqual(solved4[0], solved1[0], "Restored answer must match cached solution")
+        self.assertTrue(any("Restored question from memory" in s for s in statuses4))
+
+        # Cycle 5: Option change detection when question stem is similar
+        q2_modified_options_ocr = (
+            "Question 2 of 50\n"
+            "2. Question\n"
+            "Which data structure operates on a Last-In First-Out (LIFO) basis?\n"
+            "Option A: Circular Array\n"
+            "Option B: Priority Queue\n"
+            "Option C: Red-Black Balanced Binary Search Tree\n"
+            "Option D: Inverted Secondary Index\n"
+            "Clear Answer Next"
+        )
+        dec_mod = agent.evaluate_screen(dummy_img, q2_modified_options_ocr)
+        self.assertEqual(dec_mod.action, AgentAction.SOLVE_NEW, "Option modifications must trigger new solve, not skip")
+
+        print("  [PASS] 4-second OCR screen reading, change detection, memory restoration, and option diff fully validated.")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+
+

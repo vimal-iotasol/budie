@@ -1,0 +1,156 @@
+# ==============================================================================
+# Budie - .gitignore
+# Tech stack: Python 3.10+, PyQt6, PyInstaller, faster-whisper, Deepgram, OCR
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Byte-compiled / optimized / DLL files
+# ------------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+
+# C extensions & dynamic libraries
+*.dylib
+*.dll
+
+# ------------------------------------------------------------------------------
+# Virtual Environments
+# ------------------------------------------------------------------------------
+.venv/
+venv/
+env/
+ENV/
+env.bak/
+venv.bak/
+
+# ------------------------------------------------------------------------------
+# Packaging & Distribution (PyInstaller, wheel, setuptools)
+# ------------------------------------------------------------------------------
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+*.whl
+*.manifest
+
+# PyInstaller temporary files (do NOT ignore the source budie.spec)
+budie.exe
+!budie.spec
+
+# Windows Shortcuts created by installers
+*.lnk
+
+# ------------------------------------------------------------------------------
+# Environment Variables & Secrets
+# ------------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+*.crt
+
+# ------------------------------------------------------------------------------
+# Personal Career Context & Candidate Documents (PII / Sensitive)
+# ------------------------------------------------------------------------------
+# Candidates' personal resumes, job descriptions, and parsed documents
+context/resume.txt
+context/job_description.txt
+context/*.pdf
+context/*.docx
+!context/.gitkeep
+!context/*.example
+
+# ------------------------------------------------------------------------------
+# Local Databases & Knowledge Base Index
+# ------------------------------------------------------------------------------
+data/
+*.sqlite3
+*.sqlite
+*.db
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+
+# ------------------------------------------------------------------------------
+# Model Weights & Audio / Speech / OCR Caches
+# ------------------------------------------------------------------------------
+.cache/
+models/
+whisper/
+*.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+
+# Temporary audio captures & screen capture dumps
+*.wav
+*.mp3
+*.ogg
+*.flac
+temp_*.png
+capture_*.png
+screenshot_*.png
+
+# ------------------------------------------------------------------------------
+# Testing, Coverage & Linters
+# ------------------------------------------------------------------------------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+dmypy.json
+
+# ------------------------------------------------------------------------------
+# Logs & Temporary Files
+# ------------------------------------------------------------------------------
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+
+# ------------------------------------------------------------------------------
+# Operating System Artifacts
+# ------------------------------------------------------------------------------
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Linux
+*~
+
+# ------------------------------------------------------------------------------
+# IDE & Editor Files
+# ------------------------------------------------------------------------------
+.idea/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+
+# VS Code (preserve shared settings & launch configs if present, ignore local/user cache)
+.vscode/*
+!.vscode/settings.json
+!.vscode/launch.json
+!.vscode/extensions.json
