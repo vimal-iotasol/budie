@@ -379,13 +379,13 @@ class IntelligentAssessmentAgent:
             return False
 
         now = time.time()
-        # Purge audio entries older than 90 seconds
-        self._audio_history = [(t, h) for t, h in self._audio_history if now - t < 90.0]
+        # Purge audio entries older than 25 seconds (prevents dropping subsequent fast-paced questions)
+        self._audio_history = [(t, h) for t, h in self._audio_history if now - t < 25.0]
 
-        # Check against active audio question
+        # Check against recent audio questions (only reject near-exact audio loopback echoes)
         for _ts, past_norm in self._audio_history:
             sim = difflib.SequenceMatcher(None, norm, past_norm).ratio()
-            if sim >= 0.82:
+            if sim >= 0.92:
                 logger.debug("Agent: Audio transcript '%s' matches recent question (%s, sim=%.2f); skipping duplicate", norm[:30], past_norm[:30], sim)
                 return False
 

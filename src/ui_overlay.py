@@ -14,6 +14,7 @@ import html
 import io
 import logging
 import re
+import time
 import zipfile
 import concurrent.futures
 import xml.etree.ElementTree as ET
@@ -359,8 +360,11 @@ def _inline_format(text: str) -> str:
         ("Situation", "#38bdf8"),
         ("Task", "#fbbf24"),
         ("Action", "#34d399"),
+        ("Result & Reflection", "#a78bfa"),
         ("Result", "#a78bfa"),
+        ("Reflection", "#a78bfa"),
         ("Direct Answer", "#60a5fa"),
+        ("Direct Architecture", "#60a5fa"),
         ("Architecture", "#38bdf8"),
         ("Approach", "#38bdf8"),
         ("Complexity", "#f472b6"),
@@ -386,8 +390,9 @@ def _inline_format(text: str) -> str:
         ("Rationale", "#fbbf24"),
     ]
     for kw, color in star_keywords:
-        pattern = rf"\*\*{kw}(:?)\*\*"
-        repl = rf"<b style='color:{color};font-size:13px;'>{kw}\1</b>"
+        kw_esc = html.escape(kw)
+        pattern = rf"\*\*{re.escape(kw_esc)}(:?)\*\*"
+        repl = rf"<b style='color:{color};font-size:13px;'>{kw_esc}\1</b>"
         escaped = re.sub(pattern, repl, escaped, flags=re.IGNORECASE)
 
     # Highlight Option letter headers in concise answers: Option A:, Option B:, etc.
@@ -1863,7 +1868,7 @@ class OverlayWindow(QMainWindow):
         if self._current_question:
             q_disp = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", self._current_question, flags=re.IGNORECASE).strip()
             parts.append(
-                f"<div style='color:{accent};font-weight:bold;font-size:13px;line-height:1.4;margin-bottom:4px;'>"
+                f"<div style='color:{accent};font-weight:bold;font-size:13px;line-height:1.4;margin-bottom:4px;word-break:break-word;'>"
                 f"Q: {html.escape(q_disp)}</div>"
                 f"<hr style='border:none;border-top:1px solid #374151;margin:6px 0;'>"
             )
@@ -1876,7 +1881,12 @@ class OverlayWindow(QMainWindow):
             )
         self.answer_view.setHtml("".join(parts))
         scrollbar = self.answer_view.verticalScrollBar()
-        scrollbar.setValue(scrollbar.maximum())
+        # Keep question and first talking points visible when answering begins,
+        # or follow scrollbar if user has scrolled down into long answers
+        if not self._current_answer or len(self._current_answer) < 120:
+            scrollbar.setValue(0)
+        elif scrollbar.maximum() - scrollbar.value() < 60:
+            scrollbar.setValue(scrollbar.maximum())
 
     def append_answer_token(self, token: str) -> None:
         self._current_answer += token
@@ -1904,7 +1914,7 @@ class OverlayWindow(QMainWindow):
         if self._current_question:
             q_disp = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", self._current_question, flags=re.IGNORECASE).strip()
             parts.append(
-                f"<div style='color:{accent};font-weight:bold;font-size:13px;line-height:1.4;margin-bottom:4px;'>"
+                f"<div style='color:{accent};font-weight:bold;font-size:13px;line-height:1.4;margin-bottom:4px;word-break:break-word;'>"
                 f"Q: {html.escape(q_disp)}</div>"
                 f"<hr style='border:none;border-top:1px solid #374151;margin:6px 0;'>"
             )
@@ -1914,12 +1924,14 @@ class OverlayWindow(QMainWindow):
         self.answer_view.setHtml("".join(parts))
 
     def clear(self) -> None:
+        self._pending_tokens = 0
         self._current_question = ""
         self._current_answer = ""
         self.caption_label.setText("Awaiting interviewer speech...")
         self.answer_view.clear()
 
     def set_answer_header(self, question: str) -> None:
+        self._pending_tokens = 0
         self._current_question = question.strip()
         self._current_answer = ""
         self._render_answer_html(placeholder="⏳ Analyzing question & matching candidate career context...")

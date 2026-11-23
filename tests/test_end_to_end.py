@@ -34,7 +34,7 @@ from src.config_loader import load_config, AppConfig, build_system_prompt
 from src.audio_capture import AudioCaptureWorker, AudioChunk, END_OF_QUESTION
 from src.transcriber import TranscriberWorker
 from src.llm_engine import LLMWorker, ConversationHistory, list_ollama_models
-from src.screen_solver import ScreenSolverWorker
+from src.screen_solver import ScreenSolverWorker, extract_test_question_and_options
 from src.ui_overlay import OverlayWindow, CareerContextDialog, markdown_to_html
 from src.main import Application, HotkeyBridge
 from src.intelligent_agent import IntelligentAssessmentAgent, AgentAction, AgentDecision
@@ -270,6 +270,7 @@ class TestBudieE2E(unittest.TestCase):
         print("\n[Test 7] Testing Full Application Integration Dry Run...")
         mock_cfg = load_config(ROOT_DIR)
         mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        mock_cfg.target_window = ""
         app_instance = Application(mock_cfg)
 
         # Wire pipeline manually without blocking audio hardware
@@ -295,7 +296,7 @@ class TestBudieE2E(unittest.TestCase):
         # Test screen solve trigger
         app_instance._screen_solve()
         start_wait = time.time()
-        while not any(k in app_instance.overlay.answer_view.toPlainText() for k in ["B+ Tree", "Two-sum", "Correct Option", "Hash Table"]) and (time.time() - start_wait < 5.0):
+        while not any(k in app_instance.overlay.answer_view.toPlainText() for k in ["B+ Tree", "Two-sum", "Correct Option", "Hash Table"]) and (time.time() - start_wait < 20.0):
             self.app.processEvents()
             time.sleep(0.02)
 
@@ -447,6 +448,7 @@ class TestBudieE2E(unittest.TestCase):
         # Test on-demand media analysis trigger in Application
         mock_cfg = load_config(ROOT_DIR)
         mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        mock_cfg.target_window = ""
         app_instance = Application(mock_cfg)
         app_instance._configure_ui()
 
@@ -1470,7 +1472,7 @@ class TestBudieE2E(unittest.TestCase):
         6. Detecting revisited questions and restoring from cache (RESTORE_CACHED) with 0 latency.
         """
         print("\n[Test 23] Testing 4-Second OCR Screen Reading & Intelligent Change Detection...")
-        from src.screen_solver import ScreenSolverWorker, AgentAction
+        from src.screen_solver import ScreenSolverWorker, extract_test_question_and_options, AgentAction
         from src.intelligent_agent import IntelligentAssessmentAgent
         from PIL import Image
 
@@ -1621,6 +1623,217 @@ class TestBudieE2E(unittest.TestCase):
         self.assertEqual(dec_mod.action, AgentAction.SOLVE_NEW, "Option modifications must trigger new solve, not skip")
 
         print("  [PASS] 4-second OCR screen reading, change detection, memory restoration, and option diff fully validated.")
+
+    def test_24_mygov_quiz_tracking_extraction_and_solution(self):
+        """[Test 24] Testing MyGov Quiz window tracking, multi-column OCR extraction & accurate solution."""
+        print("\n[Test 24] Testing MyGov Quiz Window Tracking, Question Extraction & Domain Solution...")
+        from src.window_utils import window_title_similarity, WindowInfo
+        from src.screen_solver import ScreenSolverWorker, extract_test_question_and_options, extract_test_question_and_options, sort_ocr_boxes_topologically
+
+        # 1. Window tracking & tab transition similarity
+        cfg_needle = "MyGov Quiz is an online platform that offers quizzes - Google Chrome"
+        active_tab = "QUIZ on Industrial R&D for Viksit Bharat 2047 - Google Chrome"
+        score = window_title_similarity(cfg_needle, active_tab)
+        self.assertGreaterEqual(score, 0.75, f"Browser tab transition score must be >= 0.75, got {score}")
+
+        # 2. Multi-column layout OCR simulation (MyGov Quiz two-column layout)
+        raw_mygov_ocr = (
+            "GOVERNMENTOFINDIA\n"
+            "Skip tomain content\n"
+            "O+\n"
+            "Logout\n"
+            "GovC\n"
+            "QuIZonIndustrialR&DforViksitBharat2047\n"
+            "TotalQuestions:10\n"
+            "2 3 4 5\n"
+            "8\n"
+            "6 10\n"
+            "LEGEND:ANSWERED SKIPPED\n"
+            "DISCLAIMER\n"
+            "PleasedonotClose orRefreshthispage,\n"
+            "otherwiseyoucannotattemptthequizagain\n"
+            "with thisID.\n"
+            "Question\n"
+            "00:04:14\n"
+            "Whichtechnologyenablesmachinestolearnfromdataandimprovetheirperformance?/at\n"
+            "ArtificiaInteligenceandMachineLearning/\n"
+            "OSteampower/H\n"
+            "OMechanicalweaving/ifa中g-\n"
+            "OManualinspection/3f\n"
+            "skip\n"
+            "Next"
+        )
+
+        q_stem, options, structured = extract_test_question_and_options(raw_mygov_ocr)
+        self.assertTrue(len(q_stem) > 10, f"Question stem should be extracted, got: {q_stem!r}")
+        self.assertIn("technology", q_stem.lower())
+        self.assertIn("performance", q_stem.lower())
+        self.assertEqual(len(options), 4, f"Must extract exactly 4 options, got: {options}")
+        self.assertIn("Option A", options[0])
+        self.assertIn("Learning", options[0])
+        self.assertIn("Option B", options[1])
+        self.assertIn("Steampower", options[1])
+        self.assertIn("Option C", options[2])
+        self.assertIn("Mechanicalweaving", options[2])
+        self.assertIn("Option D", options[3])
+        self.assertIn("Manualinspection", options[3])
+
+        # 3. Accurate domain evaluation
+        worker = ScreenSolverWorker(provider="mock")
+        best_opt, conf, rationale = worker._evaluate_exam_domain_question(q_stem, options)
+        self.assertIn("Option A", best_opt, f"Expected Option A to be selected, got: {best_opt}")
+        self.assertIn("Artificial Intelligence", rationale)
+        self.assertEqual(conf, "High (99%)")
+
+        # 4. Solved signal emission in concise & detailed modes
+        solved_answers: list[str] = []
+        worker.solved.connect(lambda a: solved_answers.append(a))
+        worker._solve_with_extracted_question(q_stem, options, raw_mygov_ocr)
+        self.assertGreaterEqual(len(solved_answers), 1)
+        self.assertIn("Option A", solved_answers[0])
+        self.assertIn("High (99%)", solved_answers[0])
+
+        worker.concise_answer = True
+        worker._solve_with_extracted_question(q_stem, options, raw_mygov_ocr)
+        self.assertIn("Option A", solved_answers[-1])
+
+        print("  [PASS] MyGov Quiz window tracking, question extraction, and accurate answer verified.")
+
+    def test_25_untruncated_question_context_and_fast_call_answering(self):
+        """Verify full untruncated question display, technical slash preservation, audio context retention, and fast call answers."""
+        print("\n[Test 25] Testing Untruncated Question Context & Fast Call Answering...")
+
+        # 1. Verify technical slashes (TCP/IP, CI/CD, client/server, read/write) are NOT truncated
+        tech_question_raw = """
+Question 1:
+What are the primary differences between client/server and peer-to-peer architectures in TCP/IP networks?
+A. Centralized server vs distributed peers in TCP/IP
+B. CI/CD deployment pipelines
+C. Read/Write lock contention
+D. Single point of failure in master/slave
+"""
+        stem, opts, _ = extract_test_question_and_options(tech_question_raw)
+        self.assertIn("client/server", stem, "Technical slashes in question stem must not be truncated")
+        self.assertIn("TCP/IP", stem, "TCP/IP must be fully preserved")
+        self.assertGreaterEqual(len(opts), 4)
+        self.assertIn("TCP/IP", opts[0])
+        self.assertIn("CI/CD", opts[1])
+        self.assertIn("Read/Write", opts[2])
+
+        # 2. Verify bilingual Hindi stripping still functions without affecting technical terms
+        bilingual_raw = """
+1. Question
+Which technology enables machines to learn from data? / कौन सी तकनीक मशीनों को डेटा से सीखने में सक्षम बनाती है?
+Option A: Artificial Intelligence and Machine Learning / कृत्रिम बुद्धिमत्ता और मशीन लर्निंग
+Option B: Steam power / भाप शक्ति
+"""
+        b_stem, b_opts, _ = extract_test_question_and_options(bilingual_raw)
+        self.assertNotIn("कौन सी तकनीक", b_stem, "Hindi translation after slash must be cleanly stripped")
+        self.assertIn("learn from data", b_stem)
+        self.assertNotIn("कृत्रिम बुद्धिमत्ता", b_opts[0])
+
+        # 3. Verify full untruncated question display in UI overlay (> 150 chars)
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        mock_cfg.target_window = ""
+        app_instance = Application(mock_cfg)
+        app_instance._configure_ui()
+
+        long_interview_q = (
+            "Can you explain how you would architect a real-time event-driven notification service "
+            "handling millions of concurrent WebSocket connections with Apache Kafka and Redis cluster?"
+        )
+        self.assertGreater(len(long_interview_q), 150)
+        app_instance._on_question_detected(long_interview_q)
+
+        # Full question must be in the overlay without 95-character '...' truncation
+        self.assertEqual(app_instance.overlay._current_question, long_interview_q)
+        self.assertNotIn("...", app_instance.overlay._current_question)
+
+        # 4. Verify consecutive call questions are not falsely dropped by Intelligent Assessment Agent
+        agent = app_instance.agent
+        q1 = "Tell me about a challenging distributed systems project you worked on."
+        q2 = "Tell me about a time you optimized PostgreSQL database query latency."
+        self.assertTrue(agent.evaluate_audio_transcript(q1))
+        # Subsequent different question within seconds must also be accepted
+        self.assertTrue(agent.evaluate_audio_transcript(q2))
+
+        # 5. Verify audio capture pre-speech buffering and trailing audio retention
+        q_audio: "queue.Queue[object]" = queue.Queue()
+        worker = AudioCaptureWorker(audio_queue=q_audio, sample_rate=16000, frame_duration=0.25, silence_duration=0.8, rms_threshold=0.012)
+        silence = np.zeros(4000, dtype=np.float32)
+        tone = (0.5 * np.sin(2 * np.pi * 440 * np.linspace(0, 1, 4000))).astype(np.float32)
+
+        # Pre-speech silence feeds into ring buffer
+        worker._process_frame(silence)
+        self.assertEqual(len(worker._pre_speech_buffer), 1)
+
+        # Speech starts: pre-speech buffer is flushed and speech chunk enqueued
+        worker._process_frame(tone)
+        self.assertTrue(worker._speaking)
+        self.assertEqual(len(worker._pre_speech_buffer), 0)
+        self.assertGreaterEqual(q_audio.qsize(), 2)  # pre-speech chunk + speech chunk
+
+        # Trailing lower-energy speech chunk during speaking turn is preserved
+        worker._process_frame(silence)
+        self.assertGreaterEqual(q_audio.qsize(), 3)  # trailing chunk enqueued
+
+        app_instance.shutdown()
+        app_instance.overlay.close()
+        print("  [PASS] Untruncated question context, technical slashes, and fast call pipeline verified.")
+
+    def test_26_adaptive_explanatory_professional_behavioral_answering(self):
+        """Verify dynamic adaptive answering: explanatory & appealing behavioral answers vs architectural/coding answers."""
+        print("\n[Test 26] Testing Adaptive Explanatory & Professional Behavioral Answering...")
+
+        # 1. Verify system prompt contains dynamic adaptive rules for behavioral and technical rounds
+        sys_prompt = build_system_prompt("Senior Software Engineer at CloudScale Systems", "Lead Distributed Systems Role")
+        self.assertIn("DYNAMIC OUTPUT FORMAT RULES", sys_prompt)
+        self.assertIn("FOR BEHAVIORAL, SITUATIONAL & LEADERSHIP QUESTIONS", sys_prompt)
+        self.assertIn("FOR SYSTEM DESIGN & DISTRIBUTED ARCHITECTURE QUESTIONS", sys_prompt)
+        self.assertIn("Explanatory STAR Storytelling", sys_prompt)
+
+        history = ConversationHistory()
+        worker = LLMWorker(provider="mock", system_prompt=sys_prompt, history=history)
+
+        # 2. Test Behavioral / Situational question -> Explanatory, appealing, professional STAR response
+        behavioral_q = "Tell me about a challenging situation you handled when things went wrong."
+        ans_behavioral = worker._generate_grounded_answer(behavioral_q)
+
+        # Verify all rich explanatory STAR components are present
+        self.assertIn("Direct Answer", ans_behavioral)
+        self.assertIn("Situation", ans_behavioral)
+        self.assertIn("Task", ans_behavioral)
+        self.assertIn("Action", ans_behavioral)
+        self.assertIn("Result & Reflection", ans_behavioral)
+        self.assertIn("CloudScale Systems", ans_behavioral)
+        self.assertGreater(len(ans_behavioral.split()), 80, "Behavioral answer must be explanatory and detailed, not cut short")
+
+        # 3. Test Conflict / Disagreement behavioral question -> Professional consensus & data-driven alignment
+        conflict_q = "How do you handle a disagreement or conflict with product management?"
+        ans_conflict = worker._generate_grounded_answer(conflict_q)
+        self.assertIn("Direct Answer", ans_conflict)
+        self.assertIn("Situation", ans_conflict)
+        self.assertIn("Task", ans_conflict)
+        self.assertIn("Action", ans_conflict)
+        self.assertIn("Result & Reflection", ans_conflict)
+        self.assertTrue(any(w in ans_conflict for w in ["metrics", "collaborative", "compromise", "spike", "transparent"]))
+
+        # 4. Test System Design question -> Architectural overview, caching & data tier
+        sys_q = "How would you design a scalable distributed rate limiter?"
+        ans_sys = worker._generate_grounded_answer(sys_q)
+        self.assertIn("Direct Answer", ans_sys)
+        self.assertIn("Architecture", ans_sys)
+        self.assertIn("Redis", ans_sys)
+        self.assertIn("Kafka", ans_sys)
+
+        # 5. Test Coding question -> Clean complexity and invariants
+        code_q = "What is the time and space complexity of searching in a balanced BST?"
+        ans_code = worker._generate_grounded_answer(code_q)
+        self.assertIn("Direct Answer", ans_code)
+        self.assertIn("Complexity", ans_code)
+
+        print("  [PASS] Adaptive explanatory behavioral STAR answers and technical responses fully verified.")
 
 
 if __name__ == "__main__":

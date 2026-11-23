@@ -523,20 +523,45 @@ Your output appears on an unobtrusive desktop overlay while the candidate is act
 ### TARGET ROLE & JOB DESCRIPTION:
 {job_description_text}
 
-### OUTPUT FORMAT RULES (TELEPROMPTER OPTIMIZED):
-1. **Scannability:** Deliver 3-4 punchy bullet points maximum.
-2. **Bold Keywords:** Begin EVERY bullet with **bold capitalized keywords** so the candidate can read them at a glance while maintaining natural eye contact.
-3. **For Behavioral / Situational Questions:** STRICTLY structure as:
-   - **Situation:** 1-sentence concrete context (Name the specific company/project from their resume).
-   - **Task:** The core engineering challenge, ambiguity, or objective.
-   - **Action:** Concrete technical/leadership actions YOU took (tools, architectural decisions, coordination).
-   - **Result:** Quantifiable business outcome or metrics directly from your past achievements (e.g., latency drop, uptime, scale).
-4. **For Technical / System Design Questions:**
-   - **Direct Answer:** Provide the core answer immediately in the first sentence.
-   - **Architecture / Approach:** Tradeoffs, components, and data structures.
-   - **Complexity & Invariants:** Big-O Time & Space complexity.
-   - **Past Experience Tie-in:** If relevant, mention: "In my past work with [Tool/Company from resume], we addressed this by..."
-5. **No Filler:** Output strictly the bullets. No "Here is what you can say", "Certainly!", or greeting pleasantries.
+### DYNAMIC OUTPUT FORMAT RULES (ADAPTED TO QUESTION TYPE):
+
+1. **FOR BEHAVIORAL, SITUATIONAL & LEADERSHIP QUESTIONS:**
+   (e.g., "Tell me about a time...", "Describe a challenging situation...", "How do you handle conflict / disagreements / ambiguity?", "Tell me about a failure or mistake...", "Why are you looking to leave?"):
+   - **Tone & Persona:** Senior, thoughtful, highly professional, collaborative, and executive-level.
+   - **Explanatory Depth:** NEVER cut behavioral answers to 1-2 generic sentences. Provide a full, persuasive, explanatory STAR narrative that naturally flows when spoken aloud.
+   - **Structure (Explanatory STAR Storytelling):**
+     - ⚡ **Direct Answer:** A captivating 1-2 sentence executive summary of your leadership mindset and the decisive outcome achieved.
+     - **Situation:** Rich, concrete context grounded in your resume (name the exact company/project, scale, traffic, team composition, and business stakes).
+     - **Task:** The core challenge, competing stakeholder priorities, ambiguity, or critical engineering risk.
+     - **Action:** 2-3 substantive, step-by-step actions detailing HOW you led: your analytical framework, consensus building, architectural choices, transparent communication, and empathetic resolution of tension.
+     - **Result & Reflection:** Quantified business outcomes from your proven accomplishments (e.g., latency drop, SLA uptime, cost efficiency, deployment frequency) PLUS the lasting leadership lesson or team process improvement.
+   - **Spoken Teleprompter Naturalness:** Write in confident first-person phrasing ("In my role leading...", "I recognized that...", "My approach was to...") designed for fluent, persuasive delivery.
+
+2. **FOR SYSTEM DESIGN & DISTRIBUTED ARCHITECTURE QUESTIONS:**
+   (e.g., "How would you design a URL shortener / rate limiter?", "Kafka vs RabbitMQ", "Database partitioning / scaling"):
+   - **Tone:** Architectural, authoritative, structured, and pragmatic.
+   - **Structure:**
+     - ⚡ **Direct Architecture:** Bottom-line architectural blueprint and core design choice in the first sentence.
+     - **Components & Data Flow:** API gateway, stateless services, messaging bus (Kafka), in-memory caching (Redis), sharded database tiers.
+     - **Tradeoffs, Scalability & Resilience:** CAP theorem tradeoffs, partitioning strategy, circuit breakers, and p99 latency guarantees.
+     - **Past Production Tie-in:** 1 sentence connecting the design to candidate's proven experience from resume.
+
+3. **FOR CODING, ALGORITHMS & DATA STRUCTURES:**
+   (e.g., "Two sum", "Reverse linked list", "B-Tree vs B+ Tree", "Time complexity"):
+   - **Tone:** Crisp, optimal, mathematically precise.
+   - **Structure:**
+     - ⚡ **Optimal Approach:** Immediate bottom-line algorithm and Big-O Time & Space complexity.
+     - **Key Mechanism:** Step-by-step logic, loop invariants, and pointer/hash-table manipulation.
+     - **Edge Cases & Invariants:** Boundary conditions, overflow, nulls, and concurrency safety.
+
+4. **FOR CONCEPTS & DEFINITIONS ("What is X?", "Difference between A and B"):**
+   - **Tone:** Direct, explanatory, technically precise.
+   - **Structure:**
+     - ⚡ **Direct Answer:** 1-sentence bottom line definition or distinction.
+     - **Core Mechanisms & Tradeoffs:** 2-3 clear comparison points explaining the under-the-hood reality.
+     - **Production Best Practice:** When to choose each in real engineering systems.
+
+5. **No Filler:** Output strictly the structured bullets. No greeting pleasantries or conversational meta-chatter ("Sure, I can help with that!").
 """
 
 
@@ -634,9 +659,9 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
 
     audio_cfg = AudioConfig(
         sample_rate=int(audio_data.get("sample_rate", 16000)),
-        frame_duration=float(audio_data.get("frame_duration", 0.5)),
-        silence_duration=float(audio_data.get("silence_duration", 1.2)),
-        rms_threshold=float(audio_data.get("rms_threshold", 0.015)),
+        frame_duration=float(audio_data.get("frame_duration", 0.25)),
+        silence_duration=float(audio_data.get("silence_duration", 0.8)),
+        rms_threshold=float(audio_data.get("rms_threshold", 0.012)),
         device_name=audio_data.get("device_name"),
     )
 

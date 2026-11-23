@@ -389,15 +389,20 @@ class LLMWorker(QThread):
             "sql vs nosql", "database", "redis", "architect", "sharding"
         ])
 
+        is_conflict = any(k in q_lower for k in [
+            "conflict", "disagree", "dispute", "pushback", "different opinion", "compromise", "difficult stakeholder"
+        ])
+
         if is_coding:
             return (
-                "**Direct Answer:** Use a hash map for O(1) average lookups or a min-heap priority queue for top-K elements.\n"
+                "⚡ **Direct Answer:** Use a hash map for O(1) average lookups or a min-heap priority queue for top-K elements.\n"
                 "**Architecture:** Keep hot entries in Redis in-memory cache with LRU eviction policy to protect downstream DB.\n"
                 "**Complexity:** O(1) amortized lookup time, O(N) auxiliary space.\n"
                 "**Edge Cases:** Handle nil pointers, concurrent key mutations, and cache stampede with exponential backoff."
             )
         elif is_intro:
             return (
+                "⚡ **Direct Answer:** I am a Senior/Lead Systems Engineer specializing in high-throughput distributed systems, event-driven streaming, and production microservice reliability.\n"
                 "**Professional Summary:** Seasoned Lead Software Engineer with 8+ years building high-throughput distributed systems, real-time streaming architectures, and production AI platforms.\n"
                 "**Key Strengths:** Expert in Python, Go, Kafka, Redis, and low-latency microservices with focus on reliability and p99 latency optimization.\n"
                 "**Quantifiable Impact:** Led the architecture of real-time pipelines processing 15,000+ req/sec, reducing p99 latency by 84% (down to 65ms) with 99.99% uptime.\n"
@@ -405,18 +410,28 @@ class LLMWorker(QThread):
             )
         elif is_sys_design:
             return (
+                "⚡ **Direct Answer:** I architect scalable distributed platforms using decoupled event-driven microservices, multi-tier in-memory caching, and sharded relational storage with automatic failover.\n"
                 "**Architecture Overview:** Multi-tier distributed design with DNS Geo-routing, Nginx/Envoy API Gateway, stateless microservices, and distributed caching.\n"
                 "**Data Tier & Caching:** Sharded PostgreSQL with read replicas; Redis cluster for sub-5ms session & hot-data caching with write-through pattern.\n"
                 "**Asynchronous Processing:** Kafka event bus for decoupled message streaming, consumer groups, and backpressure management.\n"
                 "**Reliability & Scale:** Horizontal autoscaling (K8s HPA), circuit breakers via Resilience4j, and OpenTelemetry distributed tracing."
             )
-        else:
-            # Behavioral answer grounded in candidate's experience
+        elif is_conflict:
             return (
-                "**Situation:** In my previous role at CloudScale Systems, our payment pipeline experienced latency spikes (p99 > 420ms) under a surge of 15,000 requests/sec.\n"
-                "**Task:** I was tasked with leading the architectural overhaul to drop p99 latency below 100ms with zero downtime.\n"
-                "**Action:** Profiled execution plans, implemented multi-tier Redis caching, and migrated monolithic bottlenecks to an asynchronous Go and Kafka event pipeline.\n"
-                "**Result:** Reduced p99 latency by 84% (down to 65ms), achieved 99.99% uptime, and eliminated cross-service auth contention."
+                "⚡ **Direct Answer:** When architectural or priority disagreements arise, I depersonalize the debate by anchoring discussions around objective production metrics, customer SLAs, and rapid empirical prototyping.\n"
+                "**Situation:** At CloudScale Systems, during a critical sprint, product leadership requested rushing direct synchronous database queries to hit a partner demo deadline, whereas engineering raised serious concerns regarding database lock exhaustion under 15,000 req/sec peak loads.\n"
+                "**Task:** As the Lead Engineer, my responsibility was to protect production stability without stalling product delivery or causing cross-functional friction.\n"
+                "**Action:** Rather than rejecting the request outright, I organized an afternoon working session with the product manager and ran benchmark load tests showing the exact latency cliff. I then presented an alternative compromise: we stood up an asynchronous Redis read-cache layer within 36 hours. This satisfied the partner demo requirements on schedule while insulating the primary database.\n"
+                "**Result & Reflection:** The feature launched on time with zero database degradation, and the transparent, data-driven approach established a collaborative technical spike framework that our engineering and product teams adopted permanently."
+            )
+        else:
+            # Explanatory, appealing, professional behavioral answer grounded in candidate's experience
+            return (
+                "⚡ **Direct Answer:** In high-stakes engineering challenges, I lead with root-cause observability, transparent cross-team alignment, and decisive technical simplification to turn critical bottlenecks into resilient platforms.\n"
+                "**Situation:** In my previous role at CloudScale Systems, during a high-traffic product rollout processing over 15,000 requests per second, our core transaction pipeline experienced severe latency degradation where p99 latency spiked past 420ms, jeopardizing our enterprise customer SLAs.\n"
+                "**Task:** I was accountable for leading the rapid stabilization effort, diagnosing the root cause across distributed microservices, and reducing p99 latency below 100ms with zero production downtime.\n"
+                "**Action:** I assembled a focused cross-functional task force, instrumented distributed tracing via OpenTelemetry to isolate database row-lock contention, and executed a phased modernization: first deploying a multi-tier Redis cluster for hot-read caching, and then refactoring monolithic blocking calls into an asynchronous Go and Apache Kafka event-driven pipeline.\n"
+                "**Result & Reflection:** Within two weeks, we reduced p99 latency by 84% down to 65ms, sustained 99.99% uptime through subsequent traffic surges, and established automated latency budget checks in our CI/CD pipeline that permanently elevated engineering standards across the team."
             )
 
     def _run_mock(self, notice: str = "") -> None:

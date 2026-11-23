@@ -287,9 +287,16 @@ def window_title_similarity(needle: str, candidate: str) -> float:
         if len(intersection) >= 2 and score >= 0.35:
             score = max(score, 0.72)
 
-    # 5. Browser window tab transition:
+    # 5. Browser window tab transition & Quiz portal heuristics:
     # If both needle and candidate belong to the same browser (Chrome, Edge, Firefox, Brave, etc.)
     # and either both involve quizzes/tests/exams/assessments or needle was a portal in that browser:
+    test_kw = (
+        "quiz", "exam", "test", "assessment", "questionnaire",
+        "mygov", "viksit", "servicenow", "hackerrank", "codility"
+    )
+    n_has_test = any(k in n_lower for k in test_kw)
+    c_has_test = any(k in c_lower for k in test_kw)
+
     browsers = (
         "google chrome", "chrome", "microsoft edge", "edge",
         "mozilla firefox", "firefox", "brave", "opera", "vivaldi"
@@ -297,16 +304,12 @@ def window_title_similarity(needle: str, candidate: str) -> float:
     n_b = next((b for b in browsers if b in n_lower), None)
     c_b = next((b for b in browsers if b in c_lower), None)
     if n_b and c_b and (n_b in c_b or c_b in n_b):
-        test_kw = (
-            "quiz", "exam", "test", "assessment", "questionnaire",
-            "mygov", "viksit", "servicenow", "hackerrank", "codility"
-        )
-        n_has_test = any(k in n_lower for k in test_kw)
-        c_has_test = any(k in c_lower for k in test_kw)
         if n_has_test and c_has_test:
             score = max(score, 0.85)
         elif n_has_test or c_has_test:
             score = max(score, 0.70)
+    elif n_has_test and c_has_test and (intersection or "mygov" in n_lower or "mygov" in c_lower):
+        score = max(score, 0.65)
 
     return score
 

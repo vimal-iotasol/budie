@@ -83,9 +83,9 @@ class AudioCaptureWorker(threading.Thread):
         self,
         audio_queue: Optional["queue.Queue[object]"] = None,
         sample_rate: int = 16000,
-        frame_duration: float = 0.5,
-        silence_duration: float = 1.2,
-        rms_threshold: float = 0.015,
+        frame_duration: float = 0.25,
+        silence_duration: float = 0.8,
+        rms_threshold: float = 0.012,
         device_name: Optional[str] = None,
         on_rms: Optional[Callable[[float], None]] = None,
         on_end_of_question: Optional[Callable[[], None]] = None,
@@ -108,6 +108,7 @@ class AudioCaptureWorker(threading.Thread):
         self._silence_start: Optional[float] = None
         self._last_speech_time: float = 0.0
         self._is_simulated = False
+        self._pre_speech_buffer: list[AudioChunk] = []
         self._recent_chunks: list[AudioChunk] = []
         self._max_recent_seconds: float = 60.0
 
@@ -204,6 +205,11 @@ class AudioCaptureWorker(threading.Thread):
         if is_speech:
             if not self._speaking:
                 logger.debug("Speech started (rms=%.4f)", rms)
+                # Flush rolling pre-speech buffer so initial consonants and syllables are never clipped
+                for pre_chunk in self._pre_speech_buffer:
+                    self._recent_chunks.append(pre_chunk)
+                    self.audio_queue.put(pre_chunk)
+                self._pre_speech_buffer.clear()
             self._speaking = True
             self._last_speech_time = current_time
             self._silence_start = None
@@ -214,7 +220,11 @@ class AudioCaptureWorker(threading.Thread):
             self.audio_queue.put(chunk)
         else:
             if self._speaking:
+                # Retain trailing audio chunks during the silence-detection window so fading endings aren't lost
                 chunk = AudioChunk(pcm_bytes=pcm_bytes, rms=rms, is_speech=False, timestamp=current_time)
+                self._recent_chunks.append(chunk)
+                cutoff = current_time - self._max_recent_seconds
+                self._recent_chunks = [c for c in self._recent_chunks if c.timestamp >= cutoff]
                 self.audio_queue.put(chunk)
                 if self._silence_start is None:
                     self._silence_start = current_time
@@ -228,6 +238,12 @@ class AudioCaptureWorker(threading.Thread):
                             self.on_end_of_question()
                         except Exception:
                             pass
+            else:
+                # Keep small pre-speech ring buffer (last ~500ms)
+                pre_chunk = AudioChunk(pcm_bytes=pcm_bytes, rms=rms, is_speech=False, timestamp=current_time)
+                self._pre_speech_buffer.append(pre_chunk)
+                if len(self._pre_speech_buffer) > 2:
+                    self._pre_speech_buffer.pop(0)
 
     # ------------------------------------------------------------------ run
     def run(self) -> None:  # pragma: no cover - hardware-dependent

@@ -143,13 +143,21 @@ class TranscriberWorker(QThread):
                             transcript = ""
                         if not transcript:
                             continue
-                        if getattr(message, "is_final", False) or getattr(message, "speech_final", False):
-                            logger.debug("Deepgram final: %r", transcript)
-                            self.final_transcript.emit(transcript.strip())
+                        if getattr(message, "speech_final", False):
+                            full_tx = f"{self._current_partial} {transcript}".strip() if self._current_partial else transcript.strip()
+                            logger.debug("Deepgram speech final: %r", full_tx)
+                            self.final_transcript.emit(full_tx)
                             self._current_partial = ""
+                        elif getattr(message, "is_final", False):
+                            # Append finalized phrase and emit live partial
+                            if self._current_partial:
+                                self._current_partial = f"{self._current_partial} {transcript}".strip()
+                            else:
+                                self._current_partial = transcript.strip()
+                            self.partial_transcript.emit(self._current_partial)
                         else:
-                            self._current_partial = transcript
-                            self.partial_transcript.emit(transcript)
+                            interim = f"{self._current_partial} {transcript}".strip() if self._current_partial else transcript.strip()
+                            self.partial_transcript.emit(interim)
                     elif msg_type == "UtteranceEnd":
                         if self._current_partial.strip():
                             self.final_transcript.emit(self._current_partial.strip())
@@ -211,8 +219,10 @@ class TranscriberWorker(QThread):
 
         logger.info("Local Faster-Whisper initializing model '%s' on CPU (int8)...", self.whisper_model)
         try:
-            whisper_inst = WhisperModel(self.whisper_model, device="cpu", compute_type="int8")
-            logger.info("Local Faster-Whisper ready for live call/media audio transcription.")
+            import os
+            cpu_threads = min(4, os.cpu_count() or 4)
+            whisper_inst = WhisperModel(self.whisper_model, device="cpu", compute_type="int8", cpu_threads=cpu_threads)
+            logger.info("Local Faster-Whisper ready for live call/media audio transcription (threads=%d).", cpu_threads)
         except Exception as e:
             logger.error("Failed to load WhisperModel: %s. Falling back to mock transcriber.", e)
             self._run_mock()
@@ -234,14 +244,18 @@ class TranscriberWorker(QThread):
                     speech_chunks = 0
                     int_samples = np.frombuffer(all_bytes, dtype=np.int16)
                     float_audio = int_samples.astype(np.float32) / 32767.0
-                    if float_audio.size >= int(self.sample_rate * 0.4):  # At least 400ms of audio
+                    if float_audio.size >= int(self.sample_rate * 0.35):  # At least 350ms of audio
                         try:
                             self.partial_transcript.emit("Transcribing audio...")
                             segments, _ = whisper_inst.transcribe(
                                 float_audio,
                                 beam_size=1,
+                                temperature=0.0,
+                                best_of=1,
+                                condition_on_previous_text=False,
+                                compression_ratio_threshold=2.4,
                                 language="en",
-                                vad_filter=True,
+                                vad_filter=False,  # Audio is already pre-filtered by AudioCaptureWorker; disabling secondary VAD prevents cutting off trailing speech and saves ~400ms CPU latency
                             )
                             transcript = " ".join(seg.text.strip() for seg in segments).strip()
                             if transcript:
@@ -256,11 +270,11 @@ class TranscriberWorker(QThread):
                 continue
 
             if isinstance(item, AudioChunk):
-                if item.is_speech:
-                    speech_pcm_buffer.append(item.pcm_bytes)
-                    speech_chunks += 1
-                    if speech_chunks % 4 == 0:
-                        self.partial_transcript.emit(f"Listening to call/media ({speech_chunks * 0.5:.1f}s)...")
+                # Always append all chunks (both speech and trailing padding) so the end of the sentence is preserved
+                speech_pcm_buffer.append(item.pcm_bytes)
+                speech_chunks += 1
+                if speech_chunks % 4 == 0:
+                    self.partial_transcript.emit(f"Listening to call/media ({speech_chunks * 0.25:.1f}s)...")
 
         logger.info("Local Whisper transcriber stopped")
 

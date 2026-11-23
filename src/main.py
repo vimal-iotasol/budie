@@ -476,14 +476,14 @@ class Application:
 
     def _on_question_detected(self, question: str) -> None:
         import re
-        short_q = question.strip()
+        clean_q = question.strip()
         # Clean redundant markers like "Q:", "Question:", "Test Q:", "1. Question"
-        short_q = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", short_q, flags=re.IGNORECASE).strip()
-        if len(short_q) > 95:
-            short_q = short_q[:92] + "..."
-        if short_q:
-            self.overlay.set_answer_header(short_q)
-            self.overlay.set_status("Solving detected question...", "#3b82f6")
+        clean_q = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", clean_q, flags=re.IGNORECASE).strip()
+        if clean_q:
+            # Display the full question without truncation in the HUD question card
+            self.overlay.set_answer_header(clean_q)
+            status_summary = clean_q[:42] + "..." if len(clean_q) > 45 else clean_q
+            self.overlay.set_status(f"Solving: {status_summary}", "#3b82f6")
         # Cache the question stem so the next cycle can skip the AI if unchanged.
         if question and question.strip():
             self._last_question = question.strip()

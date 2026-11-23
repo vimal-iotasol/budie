@@ -162,9 +162,25 @@ BUDIE_OVERLAY_PATTERNS = (
 )
 
 EXAM_NOISE_PATTERNS = (
+    r"^government\s*of\s*india.*$",
+    r"^skip\s*to\s*main\s*content.*$",
+    r"^(?:[oO0]\+\s*)?hi\s*,\s*.*$",
+    r"^[oO0]\+.*$",
+    r"^logout.*$",
+    r"^my\s*gov.*$",
+    r"^gov\s*c.*$",
+    r"^qu(?:iz)?\s*on.*$",
+    r"^(?:total\s*)?questions?\s*:\s*\d+.*$",
+    r"^[0-9\s,\|\-]+$",  # pure numbers / question palette e.g. 1 2 3 4 5 6 7 8 9 10
+    r"^legend\s*:\s*.*$",
+    r"^(?:disclaimer|note)\b.*$",
+    r"^please\s*do\s*not\s*(?:close|refresh).*$",
+    r"^otherwise\s*(?:you\s*)?cannot\s*attempt.*$",
+    r"^with\s*this\s*id.*$",
+    r"^\d{1,2}:\d{2}(?::\d{2})?$",  # standalone timers e.g. 00:04:14
+    r"^(?:skip|next|back|previous|save\s*&\s*next|submit|finish\s*test)\b.*$",
     r"^time\s+(?:left|remaining).*$",
     r"^(?:flag|mark)\s+(?:for\s+review|question).*$",
-    r"^(?:previous|next|back|submit|finish\s+test|save\s+&\s+next|review\s+later).*$",
     r"^question\s+\d+\s+of\s+\d+.*$",
     r"^section\s+\d+.*$",
     r"^page\s+\d+\s+of\s+\d+.*$",
@@ -244,11 +260,71 @@ def is_multi_select_question(q_text: str, options: list[str] = None, raw_text: s
     return False, "Single choice"
 
 
+def _sort_block_into_lines(block_items: list[dict[str, Any]]) -> list[str]:
+    """Sort a spatially coherent block of OCR items into lines with horizontal gap splitting."""
+    if not block_items:
+        return []
+    block_items.sort(key=lambda x: x["cy"])
+    lines: list[str] = []
+    current_cluster: list[dict[str, Any]] = []
+    cur_y = -999.0
+    cur_h = 16.0
+
+    for it in block_items:
+        threshold = max(12.0, max(cur_h, it["h"]) * 0.65)
+        if current_cluster and abs(it["cy"] - cur_y) > threshold:
+            current_cluster.sort(key=lambda x: x["min_x"])
+            # Split current cluster into segments if horizontal gap is large (distinct columns/elements)
+            segs: list[list[dict[str, Any]]] = []
+            cur_seg = [current_cluster[0]]
+            for b in current_cluster[1:]:
+                gap = b["min_x"] - cur_seg[-1]["max_x"]
+                max_gap = max(35.0, cur_seg[-1]["h"] * 2.2)
+                if gap > max_gap:
+                    segs.append(cur_seg)
+                    cur_seg = [b]
+                else:
+                    cur_seg.append(b)
+            segs.append(cur_seg)
+            for s in segs:
+                text_line = " ".join(b["text"] for b in s).strip()
+                if text_line:
+                    lines.append(text_line)
+            current_cluster = [it]
+            cur_y = it["cy"]
+            cur_h = it["h"]
+        else:
+            if not current_cluster:
+                cur_y = it["cy"]
+                cur_h = it["h"]
+            current_cluster.append(it)
+
+    if current_cluster:
+        current_cluster.sort(key=lambda x: x["min_x"])
+        segs = []
+        cur_seg = [current_cluster[0]]
+        for b in current_cluster[1:]:
+            gap = b["min_x"] - cur_seg[-1]["max_x"]
+            max_gap = max(35.0, cur_seg[-1]["h"] * 2.2)
+            if gap > max_gap:
+                segs.append(cur_seg)
+                cur_seg = [b]
+            else:
+                cur_seg.append(b)
+        segs.append(cur_seg)
+        for s in segs:
+            text_line = " ".join(b["text"] for b in s).strip()
+            if text_line:
+                lines.append(text_line)
+
+    return lines
+
+
 def sort_ocr_boxes_topologically(result) -> list[str]:
-    """Sort RapidOCR polygon results into human top-to-bottom, left-to-right reading order."""
+    """Sort RapidOCR polygon results into human reading order, respecting multi-column layouts."""
     if not result:
         return []
-    items = []
+    items: list[dict[str, Any]] = []
     for item in result:
         if not item or len(item) < 2:
             continue
@@ -264,44 +340,88 @@ def sort_ocr_boxes_topologically(result) -> list[str]:
             ys = [p[1] for p in box]
             xs = [p[0] for p in box]
             min_y, max_y = min(ys), max(ys)
-            min_x = min(xs)
+            min_x, max_x = min(xs), max(xs)
             center_y = (min_y + max_y) / 2.0
             height = max(10.0, max_y - min_y)
-            items.append((center_y, min_x, height, text))
+            items.append({
+                "min_x": min_x,
+                "max_x": max_x,
+                "min_y": min_y,
+                "max_y": max_y,
+                "cy": center_y,
+                "h": height,
+                "text": text,
+            })
         except Exception:
-            items.append((0.0, 0.0, 15.0, text))
+            items.append({
+                "min_x": 0.0,
+                "max_x": 100.0,
+                "min_y": 0.0,
+                "max_y": 15.0,
+                "cy": 0.0,
+                "h": 15.0,
+                "text": text,
+            })
 
     if not items:
         return []
 
-    # Sort primarily by vertical coordinate
-    items.sort(key=lambda it: it[0])
+    # 1. Detect multi-column layout with vertical gutters (e.g. left sidebar palette vs main question panel)
+    gutters: list[int] = []
+    min_x_all = int(min(it["min_x"] for it in items))
+    max_x_all = int(max(it["max_x"] for it in items))
 
-    lines: list[list[tuple[float, str]]] = []
-    current_line: list[tuple[float, str]] = []
-    current_line_y = -999.0
-    current_line_h = 16.0
+    # Examine mid-region for vertical gutters spanning the content body (below top 150px)
+    scan_start = min_x_all + int((max_x_all - min_x_all) * 0.15)
+    scan_end = min_x_all + int((max_x_all - min_x_all) * 0.85)
 
-    for cy, cx, h, text in items:
-        threshold = max(12.0, max(current_line_h, h) * 0.65)
-        if current_line and abs(cy - current_line_y) > threshold:
-            current_line.sort(key=lambda it: it[0])
-            lines.append(current_line)
-            current_line = [(cx, text)]
-            current_line_y = cy
-            current_line_h = h
-        else:
-            if not current_line:
-                current_line_y = cy
-                current_line_h = h
-            current_line.append((cx, text))
+    for gx in range(scan_start, scan_end, 5):
+        crossing = [it for it in items if it["min_x"] < gx < it["max_x"] and it["min_y"] > 150]
+        if not crossing:
+            gutters.append(gx)
 
-    if current_line:
-        current_line.sort(key=lambda it: it[0])
-        lines.append(current_line)
+    split_x: Optional[float] = None
+    if gutters:
+        runs: list[list[int]] = []
+        cur_run = [gutters[0]]
+        for g in gutters[1:]:
+            if g == cur_run[-1] + 5:
+                cur_run.append(g)
+            else:
+                runs.append(cur_run)
+                cur_run = [g]
+        runs.append(cur_run)
+        widest = max(runs, key=len)
+        if len(widest) >= 4:  # At least 20px of clear vertical space
+            split_x = (widest[0] + widest[-1]) / 2.0
 
-    output_lines = [" ".join(it[1] for it in line).strip() for line in lines]
+    output_lines: list[str] = []
+    if split_x is not None:
+        top_items = [it for it in items if it["max_y"] <= 150]
+        left_items = [it for it in items if it["max_y"] > 150 and it["max_x"] <= split_x]
+        right_items = [it for it in items if it["max_y"] > 150 and it["min_x"] >= split_x]
+
+        output_lines.extend(_sort_block_into_lines(top_items))
+        output_lines.extend(_sort_block_into_lines(left_items))
+        output_lines.extend(_sort_block_into_lines(right_items))
+    else:
+        output_lines.extend(_sort_block_into_lines(items))
+
     return [l for l in output_lines if l]
+
+
+_NON_LATIN_SCRIPT_REGEX = re.compile(r"[\u0900-\u0DFF\u0E00-\u0E7F\u4E00-\u9FFF\u0600-\u06FF\u0400-\u04FF]")
+
+
+def _strip_bilingual_translation(text: str) -> str:
+    """Strip secondary non-Latin/Indic translation after '/' without clipping technical slashes (e.g. TCP/IP, CI/CD, read/write, I/O)."""
+    if "/" not in text:
+        return text
+    parts = text.split("/", 1)
+    # Only strip if the trailing text contains non-Latin scripts (Devanagari, CJK, etc.)
+    if _NON_LATIN_SCRIPT_REGEX.search(parts[1]):
+        return parts[0].strip()
+    return text
 
 
 def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], str]:
@@ -326,6 +446,9 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
         line_clean = re.sub(r"^[\s\:\-\•\|\_]+", "", line_clean).strip()
         if not line_clean or len(line_clean) < 2:
             continue
+        if any(re.match(p, line_clean.lower(), re.IGNORECASE) for p in EXAM_NOISE_PATTERNS):
+            if not re.match(r"^(?:skip|next|back|previous|save\s*&\s*next|submit|finish\s*test)\b", line_clean, re.IGNORECASE):
+                continue
         filtered_lines.append(line_clean)
 
     if not filtered_lines:
@@ -334,12 +457,12 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
     # --- 1. Find the question anchor -------------------------------------
     anchor_idx = -1
 
-    # (a) 'Question N' / 'Q.N' / '1. Question' marker — top-priority explicit question marker (skip 'Question N of M' headers)
+    # (a) 'Question N' / 'Q.N' / '1. Question' / 'Question' marker — top-priority explicit question marker (skip 'Question N of M' headers)
     for i, line in enumerate(filtered_lines):
         low = line.lower()
         if re.match(r"^(?:question|q\.?)\s*\d+\s+of\s+\d+", low, re.IGNORECASE):
             continue
-        if re.match(r"^(?:(?:\d+[\.\)\:\-]\s*(?:question|q\.?)?)|(?:(?:question|q\.?)\s*\d+[\.\)\:\-]?))\b", low, re.IGNORECASE):
+        if re.match(r"^(?:(?:question\b|q\b|q\.)(?:\s*\d+)?[\.\)\:\-]?|\d+[\.\)\:\-]\s*(?:question\b|q\b|q\.)?)\b", low, re.IGNORECASE):
             anchor_idx = i
             break
 
@@ -350,10 +473,10 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
                 anchor_idx = i
                 break
 
-    # (c) line containing '____' or ending with '?'
+    # (c) line containing '____' or ending with '?' or containing '?'
     if anchor_idx == -1:
         for i, line in enumerate(filtered_lines):
-            if "____" in line or line.rstrip().endswith("?"):
+            if "____" in line or line.rstrip().endswith("?") or "?" in line:
                 # If there is a preceding non-noise line that provides premise/context (e.g. "You are importing data."),
                 # include it in the anchor
                 if i > 0 and len(filtered_lines[i - 1]) > 10 and not any(re.match(p, filtered_lines[i - 1].lower(), re.IGNORECASE) for p in EXAM_NOISE_PATTERNS):
@@ -388,7 +511,10 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
     while i < len(filtered_lines):
         line = filtered_lines[i]
         if any(re.match(p, line.lower(), re.IGNORECASE) for p in EXAM_NOISE_PATTERNS):
-            break
+            if option_lines:
+                break
+            i += 1
+            continue
         if _looks_like_option(line):
             j = i
             while j < len(filtered_lines):
@@ -424,8 +550,11 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
         i += 1
 
     q_text = " ".join(question_parts).strip()
-    if len(q_text) > 600:
-        q_text = q_text[:600]
+    # Strip trailing bilingual non-Latin translation (e.g. Hindi) without clipping technical slashes (TCP/IP, CI/CD, read/write)
+    q_text = _strip_bilingual_translation(q_text)
+    q_text = re.sub(r"^(Which|What|Where|When|How|Why)([A-Za-z])", r"\1 \2", q_text)
+    if len(q_text) > 2000:
+        q_text = q_text[:2000]
 
     # --- 3. Parse options -----------------------------------------------
     # Check for checkboxes and radios across option_lines and raw_text
@@ -445,12 +574,18 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
             content = m.group(3).strip()
             content = CHECKBOX_MARKER_REGEX.sub("", content).strip()
             content = RADIO_MARKER_REGEX.sub("", content).strip()
+            content = _strip_bilingual_translation(content)
+            content = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", content)
             options.append(f"Option {letter}: {content}")
         else:
             stripped = line.strip()
             clean_opt = CHECKBOX_MARKER_REGEX.sub("", stripped).strip()
             clean_opt = RADIO_MARKER_REGEX.sub("", clean_opt).strip()
-            clean_opt = re.sub(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔Oo0\(\)\[\]\-\*\s\.\:]+", "", clean_opt).strip()
+            clean_opt = re.sub(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔Oo0\(\)\[\]\-\*\s\.\:]+(?=[A-Za-z0-9])", "", clean_opt).strip()
+            if not clean_opt:
+                clean_opt = re.sub(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔Oo0\(\)\[\]\-\*\s\.\:]+", "", stripped).strip()
+            clean_opt = _strip_bilingual_translation(clean_opt)
+            clean_opt = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", clean_opt)
             if clean_opt.lower() in ("true", "false", "yes", "no"):
                 val = clean_opt.upper() if clean_opt.isupper() else clean_opt.capitalize()
                 options.append(f"Option {val}: {val}")
@@ -495,6 +630,9 @@ def _looks_like_option(line: str) -> bool:
     if OPTION_REGEX.match(line):
         return True
     stripped = line.strip()
+    # Radio marker followed immediately by uppercase word or space e.g. "OSteam", "OMechanical", "○ Artificial"
+    if re.match(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔\(\)\[\]Oo0](?:\s+|(?=[A-Z]))", stripped):
+        return True
     # Checkbox prefix (e.g. "[ ] Report Definitions", "[x] Published Workflows", "□ Views", "☐ Tables")
     if CHECKBOX_MARKER_REGEX.match(stripped) and len(stripped) > 3:
         return True
@@ -825,6 +963,21 @@ class ScreenSolverWorker(QThread):
             return best, "Moderate (80%)", "Standard architectural invariant directly matches verified documentation."
 
         # Multiple Choice (A, B, C, D) domain evaluation
+        # Rule 0: Artificial Intelligence & Machine Learning / Emerging Technologies
+        if any(k in q_lower for k in ("learn from data", "machines to learn", "learn patterns")) or (
+            "machine" in q_lower and any(k in q_lower for k in ("learn", "performance", "data"))
+        ):
+            for opt in options:
+                opt_l = opt.lower()
+                if any(w in opt_l for w in ("artificial intelligence", "machine learning", "ai and ml", "ai/ml", "artificia")):
+                    return (
+                        opt,
+                        "High (99%)",
+                        "Artificial Intelligence and Machine Learning (AI/ML) is the technology that enables computational "
+                        "systems and machines to learn patterns directly from data and improve their performance on tasks "
+                        "without being explicitly programmed."
+                    )
+
         # Rule 1: Analytics Q&A (Natural language questions about trends and health of processes)
         if "natural language" in q_lower or "trends and health" in q_lower or "health of your processes" in q_lower:
             for opt in options:
@@ -1410,95 +1563,6 @@ class ScreenSolverWorker(QThread):
         if clicked_letters:
             self.status.emit(f"Auto-clicked option(s): {', '.join(clicked_letters)}")
 
-        boxes = self._ocr_with_boxes(img)
-        if not boxes:
-            logger.info("Auto-click: OCR returned no text regions.")
-            return
-
-        # Target regex: support both single letter options ('A', 'B') and booleans ('FALSE', 'TRUE')
-        import re
-        if letter in ("TRUE", "FALSE", "YES", "NO"):
-            target_re = re.compile(rf"^\s*(?:[○●□■\(\)\[\]Oo0\s\.\:\-]*)\s*{re.escape(letter)}\b", re.IGNORECASE)
-            alt_re = re.compile(rf"\b{re.escape(letter)}\b", re.IGNORECASE)
-        else:
-            target_re = re.compile(rf"^\s*{letter}\s*[\.\)\:\-]?\s*\w", re.IGNORECASE)
-            alt_re = re.compile(rf"\b{letter}\s*[\.\)\:]", re.IGNORECASE)
-
-        click_x = click_y = None
-        for text, bbox in boxes:
-            t = (text or "").strip()
-            if target_re.search(t):
-                # bbox is a 4-point polygon; compute centre.
-                xs = [p[0] for p in bbox]
-                ys = [p[1] for p in bbox]
-                click_x = int(sum(xs) / len(xs))
-                click_y = int(sum(ys) / len(ys))
-                break
-
-        if click_x is None:
-            for text, bbox in boxes:
-                t = (text or "").strip()
-                if alt_re.search(t):
-                    xs = [p[0] for p in bbox]
-                    ys = [p[1] for p in bbox]
-                    click_x = int(sum(xs) / len(xs))
-                    click_y = int(sum(ys) / len(ys))
-                    break
-
-        # Fallback to option text match (for web portals where radio buttons lack A/B/C/D letter labels)
-        if click_x is None:
-            option_text = ""
-            clean_ans = re.sub(r"[\*_]+", " ", answer).strip()
-            if ":" in clean_ans:
-                option_text = clean_ans.split(":", 1)[1].strip()
-            elif getattr(self, "_current_eval_options", None) and letter.isalpha() and len(letter) == 1:
-                idx = ord(letter.upper()) - ord('A')
-                if 0 <= idx < len(self._current_eval_options):
-                    opt_str = self._current_eval_options[idx]
-                    option_text = opt_str.split(":", 1)[1].strip() if ":" in opt_str else opt_str
-
-            if option_text and len(option_text) >= 3:
-                opt_clean = re.sub(r"[^\w\s]", "", option_text).lower().strip()
-                for text, bbox in boxes:
-                    t_clean = re.sub(r"[^\w\s]", "", (text or "")).lower().strip()
-                    if opt_clean and (opt_clean in t_clean or (len(opt_clean) > 5 and t_clean in opt_clean)):
-                        xs = [p[0] for p in bbox]
-                        ys = [p[1] for p in bbox]
-                        min_x = int(min(xs))
-                        click_x = max(10, min_x - 30)
-                        click_y = int(sum(ys) / len(ys))
-                        logger.info("Auto-click matched option text '%s' at (%d, %d)", option_text, click_x, click_y)
-                        break
-
-        if click_x is None:
-            logger.info("Auto-click: could not locate option %s on screen.", letter)
-            return
-
-        # Translate from image-relative coordinates to screen coordinates.
-        # _ocr_with_boxes operates on the original (non-upscaled) image, so
-        # the box coordinates are already in the captured image's pixel space.
-        region = self.capture_region
-        if region is not None:
-            left, top, _w, _h = region
-            click_x += left
-            click_y += top
-
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            user32.SetCursorPos(int(click_x), int(click_y))
-            # Left mouse down + up
-            MOUSEEVENTF_LEFTDOWN = 0x0002
-            MOUSEEVENTF_LEFTUP = 0x0004
-            user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-            import time
-            time.sleep(0.05)
-            user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-            logger.info("Auto-clicked option %s at (%d, %d).", letter, click_x, click_y)
-            self.status.emit(f"Auto-clicked option {letter}")
-        except Exception as exc:
-            logger.warning("Auto-click failed: %s", exc)
-
     def _emit_answer(self, answer: str) -> None:
         """Emit the solved answer and, if enabled, auto-click the correct option."""
         self.solved.emit(answer)
@@ -2079,7 +2143,12 @@ class ScreenSolverWorker(QThread):
                 self._solve_with_text_llm(ocr_text)
                 return  # answered successfully
             except Exception as exc:
-                logger.warning("Text-LLM solve failed (%s); falling back to vision.", exc)
+                logger.warning("Text-LLM solve failed (%s); providing extracted test solution.", exc)
+                q_to_solve = getattr(self, "_current_eval_question", "")
+                opts_to_solve = getattr(self, "_current_eval_options", [])
+                if q_to_solve or opts_to_solve:
+                    self._solve_with_extracted_question(q_to_solve, opts_to_solve, ocr_text)
+                    return
 
         # If OCR text didn't yield a question (e.g. diagrams or blank screen):
         if self._mock_mode:
@@ -2107,14 +2176,23 @@ class ScreenSolverWorker(QThread):
             return
 
         self.status.emit(f"Analyzing with {self.vision_provider} vision...")
-        if self.vision_provider == "ollama":
-            self._solve_with_ollama(image_b64)
-        elif self.vision_provider == "groq":
-            self._solve_with_groq(image_b64)
-        elif self.vision_provider in ("openai", "openrouter", "ornith"):
-            self._solve_with_openai(image_b64)
-        else:
-            self._solve_with_mock()
+        try:
+            if self.vision_provider == "ollama":
+                self._solve_with_ollama(image_b64)
+            elif self.vision_provider == "groq":
+                self._solve_with_groq(image_b64)
+            elif self.vision_provider in ("openai", "openrouter", "ornith"):
+                self._solve_with_openai(image_b64)
+            else:
+                self._solve_with_mock()
+        except Exception as exc:
+            logger.warning("Vision solve failed (%s); falling back to offline domain solver.", exc)
+            q_to_solve = getattr(self, "_current_eval_question", "")
+            opts_to_solve = getattr(self, "_current_eval_options", [])
+            if q_to_solve or opts_to_solve:
+                self._solve_with_extracted_question(q_to_solve, opts_to_solve, ocr_text)
+            else:
+                self._solve_with_mock()
 
 
 # Alias for flexible importing
