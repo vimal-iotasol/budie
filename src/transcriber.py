@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 import time
 from typing import Optional
@@ -23,9 +24,9 @@ from typing import Optional
 from PyQt6.QtCore import QThread, pyqtSignal
 
 try:
-    from .audio_capture import END_OF_QUESTION, AudioChunk
+    from .audio_capture import DISCARD_UTTERANCE, END_OF_QUESTION, AudioChunk
 except ImportError:
-    from src.audio_capture import END_OF_QUESTION, AudioChunk
+    from src.audio_capture import DISCARD_UTTERANCE, END_OF_QUESTION, AudioChunk
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +40,133 @@ try:
 except Exception:  # pragma: no cover
     WhisperModel = None  # type: ignore[assignment]
 
+import os
 import numpy as np
+
+# Shared pre-warmed Whisper instance so live transcription and on-demand calls reuse one model (0ms reload)
+_WHISPER_CACHE_LOCK = threading.Lock()
+_SHARED_WHISPER_INSTANCES: dict[str, object] = {}
+
+_SILENCE_HALLUCINATIONS = frozenset({
+    "you", "you.", "thank you", "thank you.", "thanks for watching", "thanks for watching.",
+    "bye", "bye.", "goodbye", "subtitles by", "amara.org",
+})
+
+_INCOMPLETE_TRAILING_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "between", "but", "by", "can",
+    "could", "for", "from", "how", "if", "in", "into", "is", "of", "on", "or",
+    "should", "that", "the", "this", "to", "what", "when", "where", "which",
+    "who", "why", "will", "with", "would",
+})
+
+_DEFAULT_DOMAIN_PROMPT = (
+    "Technical and behavioral software engineering interview call covering ServiceNow, "
+    "GlideAjax, GlideRecord, GlideSystem, g_form, Business Rule, Client Script, "
+    "Script Include, UI Policy, UI Action, ACL access control, CMDB, Flow Designer, "
+    "Transform Map, Coalesce, Update Set, Service Catalog, REST API, SQL, Kafka, Redis, "
+    "microservices, system design, and STAR behavioral questions."
+)
+
+
+def preprocess_call_audio(float_audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
+    """Clean DC offset, attenuate <85Hz rumble, and normalize quiet call speech for Whisper."""
+    if float_audio is None or float_audio.size == 0:
+        return np.zeros(0, dtype=np.float32)
+
+    audio = float_audio.astype(np.float32, copy=True)
+    # 1. Remove DC offset from soundcard loopback mixer
+    audio -= float(np.mean(audio))
+
+    # 2. Simple first-order IIR high-pass filter (~85 Hz cutoff) to clean desk hum / rumble
+    #    y[n] = alpha * (y[n-1] + x[n] - x[n-1])
+    if audio.size > 16:
+        rc = 1.0 / (2.0 * np.pi * 85.0)
+        dt = 1.0 / max(8000, int(sample_rate))
+        alpha = np.float32(rc / (rc + dt))
+        diff = np.empty_like(audio)
+        diff[0] = audio[0]
+        diff[1:] = audio[1:] - audio[:-1]
+        # Fast vectorized approximate high-pass via scipy-free smoothing subtraction
+        # Subtract smoothed low-frequency envelope (window ~ sample_rate/85 samples)
+        win = max(3, int(sample_rate / 120))
+        kernel = np.ones(win, dtype=np.float32) / float(win)
+        low_freq = np.convolve(audio, kernel, mode="same")
+        audio = audio - low_freq
+
+    # 3. Soft AGC / peak normalization so quiet remote callers aren't degraded in int8 log-Mel
+    peak = float(np.max(np.abs(audio)))
+    if 0.004 <= peak < 0.55:
+        gain = min(28.0, 0.72 / peak)
+        audio = np.clip(audio * gain, -0.99, 0.99)
+    return audio
+
+
+def get_shared_whisper_model(model_name: str = "base"):
+    """Load or return cached Faster-Whisper CPU int8 model with safe offline fallback."""
+    if WhisperModel is None:
+        return None
+    req = (model_name or "base").strip()
+    candidates = [req]
+    for fb in ("base", "tiny.en", "tiny"):
+        if fb not in candidates:
+            candidates.append(fb)
+
+    with _WHISPER_CACHE_LOCK:
+        for cand in candidates:
+            if cand in _SHARED_WHISPER_INSTANCES:
+                return _SHARED_WHISPER_INSTANCES[cand]
+
+        cpu_threads = min(4, os.cpu_count() or 4)
+        for cand in candidates:
+            # Prefer verified local snapshots first so incomplete/offline models never hang
+            for local_only in (True, False):
+                try:
+                    inst = WhisperModel(
+                        cand,
+                        device="cpu",
+                        compute_type="int8",
+                        cpu_threads=cpu_threads,
+                        local_files_only=local_only,
+                    )
+                    _SHARED_WHISPER_INSTANCES[req] = inst
+                    _SHARED_WHISPER_INSTANCES[cand] = inst
+                    logger.info(
+                        "Cached Faster-Whisper model '%s' (requested '%s', threads=%d, local_only=%s).",
+                        cand, req, cpu_threads, local_only,
+                    )
+                    return inst
+                except Exception as exc:
+                    if not local_only:
+                        logger.debug("Could not load Whisper '%s': %s", cand, exc)
+                    continue
+        return None
+
+
+def transcribe_float_audio(
+    float_audio: np.ndarray,
+    model_name: str = "base",
+    beam_size: int = 2,
+    sample_rate: int = 16000,
+) -> str:
+    """High-accuracy Whisper transcription with signal cleanup and technical domain prompting."""
+    wm = get_shared_whisper_model(model_name)
+    if wm is None or float_audio.size == 0:
+        return ""
+    cleaned = preprocess_call_audio(float_audio, sample_rate=sample_rate)
+    segments, _ = wm.transcribe(
+        cleaned,
+        beam_size=max(1, int(beam_size)),
+        temperature=0.0,
+        best_of=max(1, int(beam_size)),
+        condition_on_previous_text=False,
+        initial_prompt=_DEFAULT_DOMAIN_PROMPT,
+        without_timestamps=True,
+        compression_ratio_threshold=2.4,
+        no_speech_threshold=0.55,
+        language="en",
+        vad_filter=False,
+    )
+    return " ".join(seg.text.strip() for seg in segments).strip()
 
 
 class TranscriberWorker(QThread):
@@ -55,8 +182,8 @@ class TranscriberWorker(QThread):
         api_key: str = "",
         model: str = "nova-2",
         mode: str = "auto",
-        whisper_model: str = "tiny.en",
-        endpointing: int = 1000,
+        whisper_model: str = "base",
+        endpointing: int = 500,
         sample_rate: int = 16000,
         parent=None,
     ) -> None:
@@ -65,7 +192,7 @@ class TranscriberWorker(QThread):
         self.api_key = (api_key or "").strip()
         self.model = model
         self.mode = (mode or "auto").lower().strip()
-        self.whisper_model = whisper_model or "tiny.en"
+        self.whisper_model = whisper_model or "base"
         self.endpointing = endpointing
         self.sample_rate = sample_rate
         self._stop_event = threading.Event()
@@ -89,6 +216,9 @@ class TranscriberWorker(QThread):
             with client.listen.v1.connect(
                 model=self.model,
                 interim_results=True,
+                smart_format=True,
+                punctuate=True,
+                filler_words=False,
                 endpointing=str(self.endpointing),
                 encoding="linear16",
                 sample_rate=self.sample_rate,
@@ -109,6 +239,8 @@ class TranscriberWorker(QThread):
                                 socket.send_keep_alive()
                             except Exception:
                                 break
+                            continue
+                        if item is DISCARD_UTTERANCE:
                             continue
                         if item is END_OF_QUESTION:
                             try:
@@ -194,6 +326,13 @@ class TranscriberWorker(QThread):
                 item = self.audio_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
+            if item is DISCARD_UTTERANCE:
+                speech_chunks.clear()
+                last_live_sample_count = 0
+                last_live_text = ""
+                self.partial_transcript.emit("")
+                continue
+
             if item is END_OF_QUESTION:
                 question = mock_questions[question_index % len(mock_questions)]
                 question_index += 1
@@ -210,8 +349,67 @@ class TranscriberWorker(QThread):
                 shown = partial[: int(len(partial) * ratio)]
                 self.partial_transcript.emit(shown)
     # ------------------------------------------------------------- Local Whisper
+    @staticmethod
+    def _chunks_to_float_audio(chunks: list[AudioChunk], max_trailing_silence_chunks: int = 2) -> np.ndarray:
+        """Convert accumulated AudioChunks to float32 PCM while trimming excess trailing silence."""
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+
+        # Trim excess trailing non-speech padding chunks (> ~0.3s) so Whisper skips dead air
+        end_idx = len(chunks)
+        trailing_non_speech = 0
+        for idx in range(len(chunks) - 1, -1, -1):
+            if not chunks[idx].is_speech:
+                trailing_non_speech += 1
+            else:
+                break
+        if trailing_non_speech > max_trailing_silence_chunks:
+            end_idx = len(chunks) - (trailing_non_speech - max_trailing_silence_chunks)
+
+        trimmed = chunks[:end_idx]
+        if not trimmed:
+            return np.zeros(0, dtype=np.float32)
+        all_bytes = b"".join(c.pcm_bytes for c in trimmed)
+        int_samples = np.frombuffer(all_bytes, dtype=np.int16)
+        return int_samples.astype(np.float32) / 32767.0
+
+    def _transcribe_fast(self, whisper_inst, float_audio: np.ndarray, accurate: bool = False) -> str:
+        cleaned = preprocess_call_audio(float_audio, sample_rate=self.sample_rate)
+        beam = 2 if accurate else 1
+        segments, _ = whisper_inst.transcribe(
+            cleaned,
+            beam_size=beam,
+            temperature=0.0,
+            best_of=beam,
+            condition_on_previous_text=False,
+            initial_prompt=_DEFAULT_DOMAIN_PROMPT,
+            without_timestamps=True,
+            compression_ratio_threshold=2.4,
+            no_speech_threshold=0.55,
+            language="en",
+            vad_filter=False,
+        )
+        text = " ".join(seg.text.strip() for seg in segments).strip()
+        if text.lower() in _SILENCE_HALLUCINATIONS:
+            return ""
+        return text
+
+    @staticmethod
+    def _looks_incomplete_fragment(text: str) -> bool:
+        stripped = (text or "").rstrip()
+        if not stripped or stripped.endswith(("?", ".", "!")):
+            return False
+        if stripped.endswith((",", ";", ":", "-", "—")):
+            return True
+        words = re.findall(r"[A-Za-z0-9']+", stripped)
+        if not words:
+            return False
+        if words[-1].lower() in _INCOMPLETE_TRAILING_WORDS:
+            return True
+        return len(words) <= 4
+
     def _run_whisper(self) -> None:
-        """Local speech recognition using faster-whisper on captured PCM audio chunks."""
+        """Real-time progressive speech recognition using shared Faster-Whisper on CPU."""
         if WhisperModel is None:
             logger.warning("faster-whisper is not installed. Falling back to mock transcriber.")
             self._run_mock()
@@ -219,45 +417,71 @@ class TranscriberWorker(QThread):
 
         logger.info("Local Faster-Whisper initializing model '%s' on CPU (int8)...", self.whisper_model)
         try:
-            import os
-            cpu_threads = min(4, os.cpu_count() or 4)
-            whisper_inst = WhisperModel(self.whisper_model, device="cpu", compute_type="int8", cpu_threads=cpu_threads)
-            logger.info("Local Faster-Whisper ready for live call/media audio transcription (threads=%d).", cpu_threads)
+            whisper_inst = get_shared_whisper_model(self.whisper_model)
+            if whisper_inst is None:
+                raise RuntimeError("WhisperModel unavailable")
+            logger.info("Local Faster-Whisper ready for real-time call audio transcription.")
         except Exception as e:
             logger.error("Failed to load WhisperModel: %s. Falling back to mock transcriber.", e)
             self._run_mock()
             return
 
-        speech_pcm_buffer: list[bytes] = []
-        speech_chunks = 0
+        speech_chunks: list[AudioChunk] = []
+        last_live_sample_count = 0
+        last_live_text = ""
+        min_final_samples = int(self.sample_rate * 0.30)  # At least 300ms of speech
+        live_step_samples = int(self.sample_rate * 1.15)  # Stream live words every ~1.15s
 
         while not self._stop_event.is_set():
             try:
-                item = self.audio_queue.get(timeout=0.25)
+                item = self.audio_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
 
+            if item is DISCARD_UTTERANCE:
+                speech_chunks.clear()
+                last_live_sample_count = 0
+                last_live_text = ""
+                self.partial_transcript.emit("")
+                continue
+
             if item is END_OF_QUESTION:
-                if speech_pcm_buffer:
-                    all_bytes = b"".join(speech_pcm_buffer)
-                    speech_pcm_buffer.clear()
-                    speech_chunks = 0
-                    int_samples = np.frombuffer(all_bytes, dtype=np.int16)
-                    float_audio = int_samples.astype(np.float32) / 32767.0
-                    if float_audio.size >= int(self.sample_rate * 0.35):  # At least 350ms of audio
+                if speech_chunks:
+                    # Guard against mid-sentence breath pauses cutting an incomplete fragment
+                    if last_live_text and self._looks_incomplete_fragment(last_live_text) and len(speech_chunks) < 120:
                         try:
-                            self.partial_transcript.emit("Transcribing audio...")
-                            segments, _ = whisper_inst.transcribe(
-                                float_audio,
-                                beam_size=1,
-                                temperature=0.0,
-                                best_of=1,
-                                condition_on_previous_text=False,
-                                compression_ratio_threshold=2.4,
-                                language="en",
-                                vad_filter=False,  # Audio is already pre-filtered by AudioCaptureWorker; disabling secondary VAD prevents cutting off trailing speech and saves ~400ms CPU latency
-                            )
-                            transcript = " ".join(seg.text.strip() for seg in segments).strip()
+                            peek = self.audio_queue.get(timeout=0.9)
+                            if isinstance(peek, AudioChunk) and peek.is_speech:
+                                speech_chunks.append(peek)
+                                continue
+                            elif peek is not END_OF_QUESTION and isinstance(peek, AudioChunk):
+                                speech_chunks.append(peek)
+                        except queue.Empty:
+                            pass
+
+                    float_audio = self._chunks_to_float_audio(speech_chunks)
+                    peak_rms = max((c.rms for c in speech_chunks), default=0.0)
+                    speech_chunks.clear()
+
+                    total_samples = int(float_audio.size)
+                    new_tail_samples = total_samples - last_live_sample_count
+                    cached_text = last_live_text
+                    last_live_sample_count = 0
+                    last_live_text = ""
+
+                    if total_samples >= min_final_samples and peak_rms >= 0.002:
+                        try:
+                            # If partial already captured the complete question within last 0.25s, emit in 0ms!
+                            if (
+                                cached_text
+                                and new_tail_samples <= int(self.sample_rate * 0.25)
+                                and len(cached_text.split()) >= 4
+                                and cached_text[-1] in ("?", ".")
+                            ):
+                                transcript = cached_text
+                            else:
+                                transcript = self._transcribe_fast(whisper_inst, float_audio, accurate=True)
+
                             if transcript:
                                 logger.info("Local Whisper transcribed audio: '%s'", transcript)
                                 self.partial_transcript.emit("")
@@ -267,14 +491,32 @@ class TranscriberWorker(QThread):
                         except Exception as exc:
                             logger.error("Whisper transcription error: %s", exc)
                             self.partial_transcript.emit("")
+                    else:
+                        self.partial_transcript.emit("")
                 continue
 
             if isinstance(item, AudioChunk):
-                # Always append all chunks (both speech and trailing padding) so the end of the sentence is preserved
-                speech_pcm_buffer.append(item.pcm_bytes)
-                speech_chunks += 1
-                if speech_chunks % 4 == 0:
-                    self.partial_transcript.emit(f"Listening to call/media ({speech_chunks * 0.25:.1f}s)...")
+                speech_chunks.append(item)
+                total_bytes = sum(len(c.pcm_bytes) for c in speech_chunks)
+                total_samples = total_bytes // 2
+
+                # Live progressive word transcription while interviewer speaks!
+                if item.is_speech and (total_samples - last_live_sample_count) >= live_step_samples:
+                    try:
+                        snap_audio = self._chunks_to_float_audio(speech_chunks, max_trailing_silence_chunks=1)
+                        # Cap live preview window to last 10s to guarantee <250ms compute time
+                        max_live_samples = self.sample_rate * 10
+                        if snap_audio.size > max_live_samples:
+                            snap_audio = snap_audio[-max_live_samples:]
+                        live_text = self._transcribe_fast(whisper_inst, snap_audio, accurate=False)
+                        last_live_sample_count = total_samples
+                        if live_text:
+                            last_live_text = live_text
+                            self.partial_transcript.emit(live_text)
+                        else:
+                            self.partial_transcript.emit(f"Listening to call ({total_samples / self.sample_rate:.1f}s)...")
+                    except Exception:
+                        pass
 
         logger.info("Local Whisper transcriber stopped")
 

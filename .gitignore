@@ -154,3 +154,183 @@ $RECYCLE.BIN/
 !.vscode/settings.json
 !.vscode/launch.json
 !.vscode/extensions.json
+
+
+# ==============================================================================
+# Budie - .gitignore (Python Application)
+# ==============================================================================
+
+# ==============================================================================
+# 1) Python Byte-code Files
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.pyd
+
+# ==============================================================================
+# 2) Distribution & Packaging
+# ==============================================================================
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+*.whl
+*.manifest
+
+# PyInstaller temporary files
+*.spec
+*.spec.bak
+
+# Windows-specific executables & installers (already in dist/ but good to be explicit)
+budie*.exe
+
+# ==============================================================================
+# 3) Environment Variables & Secrets
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.env
+*.env.example
+!*.
+
+# ==============================================================================
+# 4) Personal Career Context (PII)
+# ==============================================================================
+!context/resume.txt
+!context/job_description.txt
+!context/*.pdf
+!context/*.docx
+
+# ==============================================================================
+# 5) Local Databases & Indexes
+# ==============================================================================
+
+# SQLite databases (already covered by data/ but adding specific extensions)
+*.sqlite3
+*.sqlite
+*.db
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+!data/knowledge_base.sqlite3
+!data/resume.sqlite3
+
+# ==============================================================================
+# 6) Model Weights & Caches
+# ==============================================================================
+
+# Model weights
+models/
+whisper/
+.cache/
+.cache/huggingface/
+
+# Fast-whisper / ONNX / PyTorch models
+*.onnx
+*.bin
+*.pt
+*.pth
+*.safetensors
+!models/tiny.onnx
+
+# ==============================================================================
+# 7) Temporary Audio & Screen Captures
+# ==============================================================================
+
+# Audio captures
+*.wav
+*.mp3
+*.ogg
+*.flac
+
+# Screen captures
+temp_*.png
+capture_*.png
+screenshot_*.png
+!captures/*.png
+
+# ==============================================================================
+# 8) Testing & Coverage
+# ==============================================================================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+dmypy.json
+
+# ==============================================================================
+# 9) Logs & Temporary Files
+# ==============================================================================
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+
+# ==============================================================================
+# 10) Operating System Files
+# ==============================================================================
+
+# Windows
+Thumbs.db
+Thumbs.db:encryptable
+ehthumbs.db
+ehthumbs_vista.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Linux/Unix
+*~
+
+# ==============================================================================
+# 11) IDE & Editor Files
+# ==============================================================================
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+
+# ==============================================================================
+# 12) Documentation & Examples (only ignore specific files)
+# ==============================================================================
+# Ignore docs/ and examples/ entirely (NOT recommended - keep if you want to 
+# share docs with users!)
+# docs/
+# examples/
+
+# Alternative: Only ignore certain example files
+# examples/*.py
+# examples/todo.md
+
+# ==============================================================================
+# 13) Data directory (UNCOMMENT with CAUTION!)
+# ==============================================================================
+# ⚠️ Uncomment the line below ONLY if you do NOT want to share your personal
+# data with the public repository. This includes: resumes, job descriptions,
+# chat history, settings, and any generated data.
+# data/
+
+# If you uncomment the line above, make sure to also uncomment:
+# - data/resume.sqlite3
+# - data/knowledge_base.sqlite3
+# - context/resume.txt
+# - context/job_description.txt
+ServiceNowDocs/*
+job_description.txt
+context/resume.txt

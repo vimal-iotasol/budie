@@ -24,29 +24,36 @@
   },
   "audio": {
     "sample_rate": 16000,
-    "frame_duration": 0.25,
-    "silence_duration": 0.8,
-    "rms_threshold": 0.012,
+    "frame_duration": 0.15,
+    "silence_duration": 1.25,
+    "rms_threshold": 0.005,
     "device_name": null
   },
   "transcriber": {
     "mode": "auto",
     "deepgram_model": "nova-2",
-    "whisper_model": "tiny.en",
-    "endpointing": 1000
+    "whisper_model": "base",
+    "endpointing": 500
   },
   "llm": {
     "provider": "nvidia",
     "base_url": "https://integrate.api.nvidia.com/v1",
-    "text_model": "nvidia/nemotron-3-super-120b-a12b",
-    "vision_model": "nvidia/nemotron-3-super-120b-a12b",
-    "vision_provider": "ornith",
-    "vision_base_url": "https://princess-guacamole-siding.ngrok-free.dev/v1",
+    "text_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "vision_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "vision_provider": "nvidia",
+    "vision_base_url": "https://integrate.api.nvidia.com/v1",
     "context_history_turns": 4,
     "temperature": 0.4,
     "max_tokens": 1024
   },
-  "target_window": "ServiceNow Scripting Locations Guide - Google Gemini - Google Chrome",
+  "knowledge": {
+    "enabled": true,
+    "docs_dir": "ServiceNowDocs/markdown",
+    "index_path": "data/servicenow_docs.sqlite3",
+    "top_k": 3,
+    "max_context_chars": 3600
+  },
+  "target_window": "Try NVIDIA NIM APIs - Google Chrome",
   "solver_mode": "auto",
   "auto_click_answer": false,
   "concise_answer": true

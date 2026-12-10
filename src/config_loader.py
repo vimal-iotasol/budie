@@ -68,9 +68,9 @@ class HotkeyConfig:
 @dataclass
 class AudioConfig:
     sample_rate: int = 16000
-    frame_duration: float = 0.5
-    silence_duration: float = 1.2
-    rms_threshold: float = 0.015
+    frame_duration: float = 0.15
+    silence_duration: float = 1.25
+    rms_threshold: float = 0.005
     device_name: Optional[str] = None
 
 
@@ -78,8 +78,8 @@ class AudioConfig:
 class TranscriberConfig:
     mode: str = "auto"
     deepgram_model: str = "nova-2"
-    whisper_model: str = "tiny.en"
-    endpointing: int = 1000
+    whisper_model: str = "base"
+    endpointing: int = 500
 
 
 @dataclass
@@ -101,13 +101,43 @@ class LLMConfig:
     max_tokens: int = 1024
 
 
+DEFAULT_NVIDIA_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+RETIRED_NVIDIA_MODELS: Dict[str, str] = {
+    "nvidia/nemotron-3-super-120b-a12b": DEFAULT_NVIDIA_MODEL,
+}
+
+
+def resolve_nvidia_model(model: str) -> str:
+    """Replace retired NVIDIA NIM model IDs with their active equivalent."""
+    m = (model or "").strip()
+    return RETIRED_NVIDIA_MODELS.get(m, m or DEFAULT_NVIDIA_MODEL)
+
+
+def _persist_env_vars(env_path: Path, updates: Dict[str, str]) -> None:
+    """Update or append key=value pairs in a .env file while preserving comments."""
+    lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
+    remaining = {k: v for k, v in updates.items()}
+    new_lines: List[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            k = stripped.split("=", 1)[0].strip()
+            if k in remaining:
+                new_lines.append(f"{k}={remaining.pop(k)}")
+                continue
+        new_lines.append(line)
+    for k, v in remaining.items():
+        new_lines.append(f"{k}={v}")
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
 @dataclass
 class KnowledgeConfig:
     enabled: bool = False
     docs_dir: str = "ServiceNowDocs/markdown"
     index_path: str = "data/servicenow_docs.sqlite3"
-    top_k: int = 5
-    max_context_chars: int = 10000
+    top_k: int = 3
+    max_context_chars: int = 3600
 
 
 @dataclass
@@ -335,7 +365,29 @@ class AppConfig:
 
                 with open(config_path, "w", encoding="utf-8") as f:
                     json.dump(cfg_data, f, indent=2)
-                logger.info(f"Updated LLM provider in config.json: {self.llm.provider}")
+
+                # Also synchronize .env and os.environ so API keys & provider updates survive restarts
+                env_updates: Dict[str, str] = {
+                    "LLM_PROVIDER": self.llm.provider,
+                }
+                if self.llm.base_url:
+                    env_updates["PRIMARY_MODEL_BASE_URL"] = self.llm.base_url
+                if self.llm.text_model:
+                    env_updates["PRIMARY_MODEL_NAME"] = self.llm.text_model
+                key_env_map = {
+                    "nvidia": ("NVIDIA_API_KEY", self.nvidia_api_key),
+                    "groq": ("GROQ_API_KEY", self.groq_api_key),
+                    "openai": ("OPENAI_API_KEY", self.openai_api_key),
+                    "anthropic": ("ANTHROPIC_API_KEY", self.anthropic_api_key),
+                    "openrouter": ("OPENROUTER_API_KEY", self.openrouter_api_key),
+                }
+                if api_key is not None and self.llm.provider in key_env_map:
+                    env_var_name, env_var_val = key_env_map[self.llm.provider]
+                    env_updates[env_var_name] = env_var_val
+                _persist_env_vars(self.root_dir / ".env", env_updates)
+                for k, v in env_updates.items():
+                    os.environ[k] = v
+                logger.info(f"Updated LLM provider in config.json & .env: {self.llm.provider}")
             except Exception as e:
                 logger.error(f"Failed to persist provider config: {e}")
 
@@ -659,16 +711,17 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
 
     audio_cfg = AudioConfig(
         sample_rate=int(audio_data.get("sample_rate", 16000)),
-        frame_duration=float(audio_data.get("frame_duration", 0.25)),
-        silence_duration=float(audio_data.get("silence_duration", 0.8)),
-        rms_threshold=float(audio_data.get("rms_threshold", 0.012)),
+        frame_duration=float(audio_data.get("frame_duration", 0.15)),
+        silence_duration=float(audio_data.get("silence_duration", 1.25)),
+        rms_threshold=float(audio_data.get("rms_threshold", 0.005)),
         device_name=audio_data.get("device_name"),
     )
 
     transcriber_cfg = TranscriberConfig(
         mode=str(transcriber_data.get("mode", "auto")),
         deepgram_model=str(transcriber_data.get("deepgram_model", "nova-2")),
-        endpointing=int(transcriber_data.get("endpointing", 1000)),
+        whisper_model=str(transcriber_data.get("whisper_model", "base")),
+        endpointing=int(transcriber_data.get("endpointing", 500)),
     )
 
     # Determine provider priority:
@@ -683,8 +736,8 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
 
     if provider == "nvidia":
         base_url = env_primary_url or str(llm_data.get("base_url", "https://integrate.api.nvidia.com/v1")).strip() or "https://integrate.api.nvidia.com/v1"
-        text_model = env_primary_name or str(llm_data.get("text_model", "nvidia/nemotron-3-super-120b-a12b")).strip() or "nvidia/nemotron-3-super-120b-a12b"
-        vision_model = env_primary_name or str(llm_data.get("vision_model", "nvidia/nemotron-3-super-120b-a12b")).strip() or "nvidia/nemotron-3-super-120b-a12b"
+        text_model = resolve_nvidia_model(env_primary_name or str(llm_data.get("text_model", DEFAULT_NVIDIA_MODEL)).strip())
+        vision_model = resolve_nvidia_model(env_primary_name or str(llm_data.get("vision_model", DEFAULT_NVIDIA_MODEL)).strip())
     elif provider == "ornith":
         base_url = env_primary_url or str(llm_data.get("base_url", "https://princess-guacamole-siding.ngrok-free.dev/v1")).strip() or "https://princess-guacamole-siding.ngrok-free.dev/v1"
         text_model = env_primary_name or str(llm_data.get("text_model", "Ornith-1.5-35B-A3B")).strip() or "Ornith-1.5-35B-A3B"
@@ -712,12 +765,27 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
         max_tokens=int(llm_data.get("max_tokens", 1024)),
     )
 
+    docs_dir_str = str(knowledge_data.get("docs_dir", "ServiceNowDocs/markdown"))
+    docs_dir_resolved = Path(docs_dir_str).expanduser()
+    if not docs_dir_resolved.is_absolute():
+        docs_dir_resolved = root / docs_dir_resolved
+    index_path_str = str(knowledge_data.get("index_path", "data/servicenow_docs.sqlite3"))
+    index_resolved = Path(index_path_str).expanduser()
+    if not index_resolved.is_absolute():
+        index_resolved = root / index_resolved
+
+    if "enabled" in knowledge_data:
+        knowledge_enabled = bool(knowledge_data["enabled"])
+    else:
+        # Auto-enable document-first search whenever ServiceNowDocs or its index is present
+        knowledge_enabled = docs_dir_resolved.is_dir() or index_resolved.is_file()
+
     knowledge_cfg = KnowledgeConfig(
-        enabled=bool(knowledge_data.get("enabled", False)),
-        docs_dir=str(knowledge_data.get("docs_dir", "ServiceNowDocs/markdown")),
-        index_path=str(knowledge_data.get("index_path", "data/servicenow_docs.sqlite3")),
-        top_k=max(1, min(int(knowledge_data.get("top_k", 5)), 10)),
-        max_context_chars=max(1000, min(int(knowledge_data.get("max_context_chars", 10000)), 24000)),
+        enabled=knowledge_enabled,
+        docs_dir=docs_dir_str,
+        index_path=index_path_str,
+        top_k=max(1, min(int(knowledge_data.get("top_k", 3)), 10)),
+        max_context_chars=max(1000, min(int(knowledge_data.get("max_context_chars", 3600)), 24000)),
     )
 
     # Resolved active API key

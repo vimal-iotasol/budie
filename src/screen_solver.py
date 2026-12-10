@@ -1689,7 +1689,12 @@ class ScreenSolverWorker(QThread):
                 if self.provider == "nvidia":
                     base = base_url or "https://integrate.api.nvidia.com/v1"
                     label = "NVIDIA"
-                    tokens_to_gen = max(tokens_to_gen, 1024)
+                    if text_model == "nvidia/nemotron-3-super-120b-a12b":
+                        text_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+                    payload["model"] = text_model
+                    if "nemotron" in text_model.lower():
+                        payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    tokens_to_gen = max(tokens_to_gen, 512)
                 elif self.provider == "ornith":
                     base = base_url or "https://princess-guacamole-siding.ngrok-free.dev/v1"
                     label = "Ornith"
@@ -1952,8 +1957,11 @@ class ScreenSolverWorker(QThread):
         }
         if self.vision_api_key and self.vision_api_key.strip() and self.vision_api_key.strip().lower() != "none":
             headers["Authorization"] = f"Bearer {self.vision_api_key.strip()}"
-        payload = {
-            "model": self.vision_model,
+        v_model = self.vision_model
+        if self.vision_provider == "nvidia" and v_model == "nvidia/nemotron-3-super-120b-a12b":
+            v_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+        payload: dict = {
+            "model": v_model,
             "messages": [
                 {"role": "system", "content": self.system_prompt},
                 {
@@ -1966,6 +1974,8 @@ class ScreenSolverWorker(QThread):
             ],
             "max_tokens": self.max_tokens,
         }
+        if self.vision_provider == "nvidia" and "nemotron" in v_model.lower():
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         try:
             with httpx.Client(timeout=45.0) as client:
                 res = client.post(url, headers=headers, json=payload)
@@ -2181,7 +2191,7 @@ class ScreenSolverWorker(QThread):
                 self._solve_with_ollama(image_b64)
             elif self.vision_provider == "groq":
                 self._solve_with_groq(image_b64)
-            elif self.vision_provider in ("openai", "openrouter", "ornith"):
+            elif self.vision_provider in ("openai", "openrouter", "ornith", "nvidia"):
                 self._solve_with_openai(image_b64)
             else:
                 self._solve_with_mock()

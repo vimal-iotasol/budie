@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 import queue
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -27,20 +29,22 @@ from PyQt6.QtWidgets import QApplication
 try:
     from .audio_capture import AudioCaptureWorker
     from .config_loader import AppConfig, load_config, parse_resume_summary
+    from .conversation_store import ConversationStore
     from .intelligent_agent import IntelligentAssessmentAgent
     from .llm_engine import ConversationHistory, LLMWorker
     from .screen_solver import ScreenSolverWorker
     from .transcriber import TranscriberWorker
-    from .ui_overlay import CareerContextDialog, OverlayWindow
+    from .ui_overlay import CareerContextDialog, ConversationHistoryDialog, OverlayWindow
     from .window_utils import get_window_bounds, find_window_by_title, find_test_or_browser_window
 except ImportError:
     from src.audio_capture import AudioCaptureWorker
     from src.config_loader import AppConfig, load_config, parse_resume_summary
+    from src.conversation_store import ConversationStore
     from src.intelligent_agent import IntelligentAssessmentAgent
     from src.llm_engine import ConversationHistory, LLMWorker
     from src.screen_solver import ScreenSolverWorker
     from src.transcriber import TranscriberWorker
-    from src.ui_overlay import CareerContextDialog, OverlayWindow
+    from src.ui_overlay import CareerContextDialog, ConversationHistoryDialog, OverlayWindow
     from src.window_utils import get_window_bounds, find_window_by_title, find_test_or_browser_window
 
 logger = logging.getLogger("budie")
@@ -75,26 +79,46 @@ class Application:
         # Shared audio queue between capture (thread) and transcriber (QThread).
         self.audio_queue: "queue.Queue[object]" = queue.Queue()
 
-        # Conversation history shared across LLM workers.
+        # Conversation history shared across LLM workers + persistent SQLite DB store.
         self.history = ConversationHistory()
+        db_root = self.config.root_dir or Path(__file__).resolve().parent.parent
+        self.conversation_store = ConversationStore(db_root / "data" / "conversation_history.sqlite3")
+        self.conversation_store.start_session()
+        self._last_saved_turn: tuple[str, str] = ("", "")
+        self._history_dialog = None
 
-        # Local documentation is opt-in and only attached to Ollama requests.
+        # Local ServiceNowDocs knowledge retrieval (enabled for ALL providers + instant call lookup)
         self.document_retriever = None
         knowledge_cfg = self.config.knowledge
         if knowledge_cfg.enabled:
-            if self.config.active_provider != "ollama":
-                logger.warning("Local documentation is enabled but will only be used with the Ollama provider.")
-            else:
-                from src.document_retriever import DocumentRetriever
+            from src.document_retriever import DocumentRetriever
 
-                index_path = Path(knowledge_cfg.index_path).expanduser()
-                if not index_path.is_absolute():
-                    index_path = self.config.root_dir / index_path
-                self.document_retriever = DocumentRetriever(
-                    index_path=index_path,
-                    top_k=knowledge_cfg.top_k,
-                    max_context_chars=knowledge_cfg.max_context_chars,
-                )
+            docs_dir = Path(knowledge_cfg.docs_dir).expanduser()
+            if not docs_dir.is_absolute():
+                docs_dir = self.config.root_dir / docs_dir
+            index_path = Path(knowledge_cfg.index_path).expanduser()
+            if not index_path.is_absolute():
+                index_path = self.config.root_dir / index_path
+
+            self.document_retriever = DocumentRetriever(
+                index_path=index_path,
+                top_k=knowledge_cfg.top_k,
+                max_context_chars=knowledge_cfg.max_context_chars,
+                docs_dir=docs_dir if docs_dir.is_dir() else None,
+            )
+            # Warm up SQLite mmap cache or start non-blocking background index build
+            if index_path.is_file():
+                threading.Thread(
+                    target=self.document_retriever.warmup,
+                    name="DocsWarmup",
+                    daemon=True,
+                ).start()
+            elif docs_dir.is_dir():
+                self.document_retriever.ensure_index_async()
+
+        # Pre-warm HTTP/TLS socket to active LLM provider in background for faster first answer
+        from src.llm_engine import warmup_http_connection
+        warmup_http_connection(self.config.active_provider, self.config.provider_base_url)
 
         # Workers.
         self.audio_worker: Optional[AudioCaptureWorker] = None
@@ -150,8 +174,11 @@ class Application:
         self._analyze_test_active = False
         self.overlay.set_analyze_test_active(False)
         self.overlay.request_context_dialog.connect(self._open_context_dialog)
+        self.overlay.request_history_dialog.connect(self._open_history_dialog)
         self.overlay.request_analyze_media.connect(self._analyze_media)
         self.overlay.request_screen_solve.connect(self._screen_solve)
+        self.overlay.request_manual_question.connect(self._on_manual_question)
+        self.overlay.history_cleared.connect(self._on_history_cleared)
 
     def _start_audio_pipeline(self) -> None:
         # 1. Audio capture (plain thread -> enqueues PCM chunks).
@@ -184,20 +211,61 @@ class Application:
         self.audio_worker.start()
 
     # -------------------------------------------------------- LLM trigger
-    def _on_final_transcript(self, transcript: str) -> None:
+    _QUESTION_STARTERS = frozenset({
+        "what", "how", "why", "when", "where", "who", "which",
+        "tell", "explain", "describe", "can", "could", "would",
+        "walk", "give", "share", "do", "did", "are", "is", "have", "please",
+    })
+
+    def _on_manual_question(self, question: str) -> None:
+        clean = (question or "").strip()
+        if not clean:
+            return
+        self.overlay.set_partial_transcript(f"✍️ {clean}")
+        self._on_final_transcript(clean, force=True, source_type="manual")
+
+    def _on_final_transcript(self, transcript: str, force: bool = False, source_type: str = "call") -> None:
         clean = transcript.strip()
         if not clean:
             return
 
-        # Intelligent Agent audio deduplication (filters echoes and immediate repeats)
+        # If the interviewer paused briefly mid-sentence and immediately continued the same
+        # thought without starting a brand-new question, merge cleanly instead of splitting turns.
+        if (
+            not force
+            and source_type == "call"
+            and getattr(self, "_active_question", "")
+            and getattr(self, "_active_source_type", "call") == "call"
+            and (time.time() - getattr(self, "_last_call_transcript_time", 0.0)) <= 3.5
+        ):
+            prev_q = self._active_question.strip()
+            first_word = (clean.split()[0].lower().rstrip(",.?!:") if clean.split() else "")
+            if (
+                prev_q
+                and not prev_q.endswith("?")
+                and clean.lower() != prev_q.lower()
+                and first_word not in self._QUESTION_STARTERS
+            ):
+                clean = f"{prev_q.rstrip(' ,.-')} {clean}".strip()
+                self.overlay.set_partial_transcript(clean)
+
+        if source_type == "call":
+            self._last_call_transcript_time = time.time()
+
+        # Snapshot active/streaming answer so mid-stream speech echoes of Budie's answer are also filtered
         if getattr(self, "agent", None) is not None:
-            if not self.agent.evaluate_audio_transcript(clean):
-                logger.debug("Intelligent Agent filtered repeated/echoed audio utterance: '%s'", clean)
+            active_ans = getattr(self.overlay, "_current_answer", "")
+            if active_ans and len(active_ans) >= 30:
+                self.agent.record_generated_answer(active_ans)
+            if not self.agent.evaluate_audio_transcript(clean, force_refresh=force):
+                logger.debug("Intelligent Agent filtered non-question/self-voice utterance: '%s'", clean)
+                # Reset caption bar cleanly so candidate's ignored voice doesn't sit as an active prompt
+                self.overlay.set_partial_transcript("")
                 return
 
         # Filter out short filler utterances if an answer is currently in progress
         words = clean.split()
-        is_filler = len(words) <= 2 and clean.lower().rstrip(".!,?") in (
+        is_filler = (not force) and len(words) <= 2 and clean.lower().rstrip(".!,?") in (
             "yeah", "yes", "no", "okay", "ok", "uh", "um", "ah", "hmm", "right",
             "sure", "alright", "got it", "i see", "thanks", "thank you", "hello", "hi"
         )
@@ -211,13 +279,16 @@ class Application:
             return
 
         self._active_question = clean
+        self._active_source_type = source_type
 
-        # Cancel any in-flight answer cleanly.
-        if self.llm_worker is not None and self.llm_worker.isRunning():
-            self.llm_worker.stop()
-            self.llm_worker.wait(300)
+        # Cancel any in-flight answer cleanly and silence stale signals from old worker.
+        if self.llm_worker is not None:
+            self.llm_worker.blockSignals(True)
+            if self.llm_worker.isRunning():
+                self.llm_worker.stop()
+                self.llm_worker.wait(300)
 
-        self.overlay.set_answer_header(clean)
+        self.overlay.set_answer_header(clean, source_type=source_type)
         self.overlay.set_status("Generating answer...", "#3b82f6")
 
         llm_cfg = self.config.llm
@@ -232,9 +303,12 @@ class Application:
             history=self.history,
             document_retriever=self.document_retriever,
         )
+        self.llm_worker.doc_context_found.connect(self.overlay.set_doc_context)
         self.llm_worker.answer_started.connect(lambda: self.overlay.set_status("Answering...", "#22c55e"))
         self.llm_worker.token_received.connect(self.overlay.append_answer_token)
-        self.llm_worker.answer_finished.connect(self._on_answer_finished)
+        self.llm_worker.answer_finished.connect(
+            lambda ans, q=clean, s=source_type: self._on_answer_finished(ans, q, s)
+        )
         self.llm_worker.error.connect(self._on_llm_error)
         self.llm_worker.ask(clean)
         self.llm_worker.start()
@@ -244,8 +318,57 @@ class Application:
         if hasattr(self.overlay, "set_answer_error"):
             self.overlay.set_answer_error(msg)
 
-    def _on_answer_finished(self, _answer: str) -> None:
+    def _on_answer_finished(
+        self,
+        answer: str,
+        question: Optional[str] = None,
+        source_type: Optional[str] = None,
+    ) -> None:
         self.overlay.set_status("Listening", "#22c55e")
+        q_text = question or getattr(self, "_active_question", "") or self.overlay._current_question
+        doc_ctx = getattr(self.overlay, "_current_doc_context", "")
+        src_type = source_type or getattr(self, "_active_source_type", "call")
+        if getattr(self, "agent", None) is not None and answer:
+            self.agent.record_generated_answer(answer)
+        self._persist_turn_to_db(q_text, answer, doc_context=doc_ctx, source_type=src_type)
+
+    def _persist_turn_to_db(
+        self, question: str, answer: str, doc_context: str = "", source_type: str = "call"
+    ) -> None:
+        q_clean = (question or "").strip()
+        a_clean = (answer or "").strip()
+        if not q_clean or not a_clean:
+            return
+        if self.config.active_provider == "mock" and not getattr(self, "_persist_mock_turns", False):
+            return
+        if (q_clean, a_clean) == getattr(self, "_last_saved_turn", ("", "")):
+            return
+        self._last_saved_turn = (q_clean, a_clean)
+        try:
+            self.conversation_store.save_turn(
+                question=q_clean,
+                answer=a_clean,
+                doc_context=doc_context,
+                source_type=source_type,
+                provider=self.config.active_provider,
+                model=self.config.llm.text_model,
+            )
+        except Exception as exc:
+            logger.warning("Failed to persist conversation turn: %s", exc)
+
+    def _on_history_cleared(self) -> None:
+        """Start a fresh DB session on Clear so archived history remains intact for future use."""
+        self.history.clear()
+        self._active_question = ""
+        self._active_source_type = "call"
+        self._last_call_transcript_time = 0.0
+        self._last_question = ""
+        self._last_answer = ""
+        self._last_saved_turn = ("", "")
+        if getattr(self, "agent", None) is not None:
+            self.agent.reset_session()
+        if getattr(self, "conversation_store", None) is not None:
+            self.conversation_store.start_session()
 
     # ----------------------------------------------------------- hotkeys
     def _register_hotkeys(self) -> None:
@@ -283,10 +406,20 @@ class Application:
         logger.info("Global hotkeys registered")
 
     def _force_answer(self) -> None:
-        """Force-trigger an answer using the latest partial transcript."""
+        """Force-trigger an immediate answer from live caption or recent loopback audio."""
         text = self.overlay.caption_label.text().replace("🎙 ", "").strip()
-        if text and text != "Awaiting interviewer speech...":
-            self._on_final_transcript(text)
+        is_placeholder = (
+            not text
+            or text.startswith("Awaiting")
+            or text.startswith("Audio listening")
+            or text.startswith("Listening to")
+            or text.startswith("Transcribing")
+        )
+        # Also record tokens into answer-echo suppression when streaming finishes early/partially
+        if not is_placeholder:
+            self._on_final_transcript(text, force=True)
+        else:
+            self._run_analyze_media()
 
     def _analyze_media(self) -> None:
         """Toggle active analysis of ongoing media/call audio."""
@@ -294,12 +427,14 @@ class Application:
         self.overlay.set_analyze_call_active(self._analyze_call_active)
 
         if self._analyze_call_active:
+            # Capture any existing live caption BEFORE resetting the label
+            existing_caption = self.overlay.caption_label.text().replace("🎙 ", "").strip()
             if self.audio_worker is not None:
                 self.audio_worker.resume_capture()
             self.overlay.set_status("Call Analysis: ON (Listening to speaker)", "#0284c7")
             self.overlay.caption_label.setText("🎙 Awaiting interviewer speech...")
-            # Analyze any ongoing call discussion or recently heard audio
-            self._run_analyze_media()
+            # Only trigger on-demand analysis if an existing caption or audible recent audio is present
+            self._run_analyze_media(override_caption=existing_caption)
         else:
             if self.audio_worker is not None:
                 self.audio_worker.pause_capture()
@@ -308,26 +443,43 @@ class Application:
             self.overlay.set_status("Call Analysis: OFF (Audio Paused)", "#9ca3af")
             self.overlay.caption_label.setText("Audio listening paused · Click 'Analyze Call' to activate")
 
-    def _run_analyze_media(self) -> None:
+    def _run_analyze_media(self, override_caption: Optional[str] = None) -> None:
         """Analyze ongoing media/call audio heard on the speaker and generate immediate answer."""
-        text = self.overlay.caption_label.text().replace("🎙 ", "").strip()
-        if not text or text.startswith("Awaiting") or text.startswith("Audio listening"):
-            if self.audio_worker and hasattr(self.audio_worker, "get_recent_speech_audio"):
-                recent_samples = self.audio_worker.get_recent_speech_audio()
-                if recent_samples.size > 8000:
+        text = (
+            override_caption
+            if override_caption is not None
+            else self.overlay.caption_label.text().replace("🎙 ", "").strip()
+        )
+        is_placeholder = (
+            not text
+            or text.startswith("Awaiting")
+            or text.startswith("Audio listening")
+            or text.startswith("Listening to")
+            or text.startswith("Transcribing")
+        )
+        if is_placeholder and self.audio_worker and hasattr(self.audio_worker, "get_recent_speech_audio"):
+            recent_samples = self.audio_worker.get_recent_speech_audio()
+            if recent_samples.size >= int(self.config.audio.sample_rate * 0.4):
+                import numpy as np
+                if float(np.max(np.abs(recent_samples))) >= 0.0025:
                     self.overlay.set_status("Transcribing ongoing audio...", "#3b82f6")
                     try:
-                        from faster_whisper import WhisperModel
-                        wm = WhisperModel(getattr(self.config.transcriber, "whisper_model", "tiny.en"), device="cpu", compute_type="int8")
-                        segments, _ = wm.transcribe(recent_samples, beam_size=1, language="en")
-                        text = " ".join(s.text.strip() for s in segments).strip()
+                        from src.transcriber import transcribe_float_audio
+                        # Transcribe up to last 12 seconds using the pre-warmed shared Whisper model
+                        tail_samples = recent_samples[-(self.config.audio.sample_rate * 12) :]
+                        model_name = getattr(self.config.transcriber, "whisper_model", "tiny.en")
+                        text = transcribe_float_audio(tail_samples, model_name=model_name)
                     except Exception as exc:
                         logger.warning("On-demand audio transcribe fallback: %s", exc)
-                        text = "Ongoing call discussion"
-        if not text or text.startswith("Awaiting") or text.startswith("Audio listening"):
-            text = "Summarize the key questions or technical discussion from this call/video and provide my tailored STAR answer."
+                        text = ""
+                    is_placeholder = not bool(text)
+
+        if is_placeholder or not text or len(text.strip()) < 3:
+            # Stay cleanly in active listening state waiting for real speech instead of sending a fake query
+            return
 
         logger.info("Analyzing ongoing media/call audio: %s", text[:80])
+        self.overlay.caption_label.setText(f"🎙 {text}")
         self.overlay.set_status("Analyzing call audio...", "#3b82f6")
         self._on_final_transcript(text)
 
@@ -481,7 +633,7 @@ class Application:
         clean_q = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", clean_q, flags=re.IGNORECASE).strip()
         if clean_q:
             # Display the full question without truncation in the HUD question card
-            self.overlay.set_answer_header(clean_q)
+            self.overlay.set_answer_header(clean_q, source_type="screen")
             status_summary = clean_q[:42] + "..." if len(clean_q) > 45 else clean_q
             self.overlay.set_status(f"Solving: {status_summary}", "#3b82f6")
         # Cache the question stem so the next cycle can skip the AI if unchanged.
@@ -494,6 +646,30 @@ class Application:
         # Cache the answer keyed to the last detected question.
         if answer and answer.strip():
             self._last_answer = answer.strip()
+            q_text = self.overlay._current_question or self._last_question
+            self._persist_turn_to_db(q_text, answer, source_type="screen")
+
+    def _open_history_dialog(self) -> None:
+        """Open the searchable conversation history database viewer."""
+        if getattr(self, "_history_dialog", None) is not None and self._history_dialog.isVisible():
+            self._history_dialog.raise_()
+            self._history_dialog.activateWindow()
+            return
+        dialog = ConversationHistoryDialog(self.conversation_store, parent=None)
+        dialog.load_session_requested.connect(self._on_load_history_session)
+        dialog.finished.connect(lambda _res=0: setattr(self, "_history_dialog", None))
+        self._history_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _on_load_history_session(self, turns: list) -> None:
+        """Restore a saved session from the database into the live overlay list & LLM history."""
+        self.overlay.load_conversation_turns(turns)
+        self.history.clear()
+        for t in turns[-4:]:
+            self.history.add(getattr(t, "question", ""), getattr(t, "answer", ""))
+        self.overlay.set_status(f"Loaded {len(turns)} saved Q&A turns", "#22c55e")
 
     def _toggle_visibility(self) -> None:
         if self.overlay.isVisible():
@@ -645,6 +821,10 @@ class Application:
             self.screen_solver.wait(1000)
         if self._hotkey_listener is not None:
             self._hotkey_listener.stop()
+        if getattr(self, "document_retriever", None) is not None and hasattr(self.document_retriever, "close"):
+            self.document_retriever.close()
+        if getattr(self, "conversation_store", None) is not None and hasattr(self.conversation_store, "close"):
+            self.conversation_store.close()
         # Disconnect all signals so stale lambdas/slots don't fire against a
         # deleted overlay after this Application is garbage collected.
         for obj in (self.audio_worker, self.transcriber_worker,

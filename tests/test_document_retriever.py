@@ -11,7 +11,7 @@ from src.llm_engine import LLMWorker
 
 
 class TestDocumentRetriever(unittest.TestCase):
-    def test_context_is_attached_only_for_live_ollama(self) -> None:
+    def test_context_is_attached_first_for_all_providers(self) -> None:
         class FakeRetriever:
             calls = 0
 
@@ -25,26 +25,42 @@ class TestDocumentRetriever(unittest.TestCase):
             system_prompt="Base prompt",
             document_retriever=retriever,
         )
+        docs_signals: list[str] = []
+        local_worker.doc_context_found.connect(docs_signals.append)
         local_worker.ask("How do incidents work?")
         local_worker._attach_document_context()
         self.assertIn("Incident API reference", local_worker.system_prompt)
+        self.assertTrue(local_worker.system_prompt.startswith("### Retrieved ServiceNow Documentation"))
+        self.assertEqual(retriever.calls, 1)
+        self.assertEqual(len(docs_signals), 1)
+
+        # Also verify idempotency (second call doesn't re-query)
+        local_worker._attach_document_context()
         self.assertEqual(retriever.calls, 1)
 
+        # Cloud providers (e.g. openrouter, nvidia) ALSO search ServiceNowDocs first!
         cloud_worker = LLMWorker(
             provider="openrouter",
+            api_key="sk-test",
             system_prompt="Base prompt",
             document_retriever=retriever,
         )
         cloud_worker.ask("How do incidents work?")
         cloud_worker._attach_document_context()
-        self.assertEqual(cloud_worker.system_prompt, "Base prompt")
-        self.assertEqual(retriever.calls, 1)
+        self.assertIn("Incident API reference", cloud_worker.system_prompt)
+        self.assertEqual(retriever.calls, 2)
 
-        local_worker._mock_mode = True
-        local_worker.system_prompt = "Base prompt"
-        local_worker._attach_document_context()
-        self.assertEqual(local_worker.system_prompt, "Base prompt")
-        self.assertEqual(retriever.calls, 1)
+        # Offline / mock mode ALSO prioritizes ServiceNowDocs grounded answers!
+        mock_worker = LLMWorker(
+            provider="mock",
+            system_prompt="Base prompt",
+            document_retriever=retriever,
+        )
+        mock_worker.ask("How do incidents work?")
+        mock_worker._attach_document_context()
+        self.assertEqual(retriever.calls, 3)
+        ans = mock_worker._generate_grounded_answer("How do incidents work?")
+        self.assertIn("Incident API reference", ans)
 
     def test_chunk_markdown_preserves_content_and_limits_size(self) -> None:
         text = "# API Reference\n\n" + ("incident update endpoint " * 300)
@@ -94,6 +110,49 @@ class TestDocumentRetriever(unittest.TestCase):
             self.assertIn("incident-api.md", updated_result)
             self.assertNotIn("catalog.md", updated_result)
             self.assertEqual(retriever.retrieve("catalog workflows"), "")
+            retriever.close()
+
+    def test_yaml_frontmatter_ranking_and_disk_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            docs = root / "ServiceNowDocs" / "markdown"
+            docs.mkdir(parents=True)
+            (docs / "business-rules.md").write_text(
+                "---\n"
+                "title: Business Rules\n"
+                "description: Server-side JavaScript configured to run when a record is displayed, inserted, updated, or deleted.\n"
+                "keywords: [business rule, before, after, async, display]\n"
+                "---\n\n"
+                "# Business Rules\n\n"
+                "A business rule runs on the server before or after database operations.\n",
+                encoding="utf-8",
+            )
+            # Even BEFORE building the SQLite index, disk fallback finds matching files cleanly
+            retriever_fallback = DocumentRetriever(root / "missing.sqlite3", top_k=2, docs_dir=docs)
+            fallback_hits = retriever_fallback.retrieve_hits("How does a business rule work?")
+            self.assertGreaterEqual(len(fallback_hits), 1)
+            self.assertEqual(fallback_hits[0].title, "Business Rules")
+            self.assertIn("server", fallback_hits[0].summary.lower())
+
+            # Pure behavioral question (no technical terms matching docs) returns no false hit
+            self.assertEqual(retriever_fallback.retrieve_hits("Tell me about yourself"), [])
+
+    def test_knowledge_auto_enables_when_servicenowdocs_present(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config_path = root / "config.json"
+            config_path.write_text("{}", encoding="utf-8")
+
+            # Disabled when neither ServiceNowDocs nor explicit knowledge flag exists
+            self.assertFalse(load_config(root).knowledge.enabled)
+
+            # Auto-enabled the moment ServiceNowDocs/markdown is placed in the root directory
+            (root / "ServiceNowDocs" / "markdown").mkdir(parents=True)
+            self.assertTrue(load_config(root).knowledge.enabled)
+
+            # Respects explicit disable
+            config_path.write_text(json.dumps({"knowledge": {"enabled": False}}), encoding="utf-8")
+            self.assertFalse(load_config(root).knowledge.enabled)
 
     def test_missing_index_returns_no_context(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

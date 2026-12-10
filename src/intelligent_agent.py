@@ -94,6 +94,8 @@ class IntelligentAssessmentAgent:
 
         # Audio history (timestamp, normalized_transcript)
         self._audio_history: List[Tuple[float, str]] = []
+        # Recently generated AI answers (timestamp, normalized_answer_text, content_words_set)
+        self._recent_generated_answers: List[Tuple[float, str, set[str]]] = []
 
     # --------------------------------------------------- Text Normalization
     @staticmethod
@@ -361,11 +363,114 @@ class IntelligentAssessmentAgent:
             return best_match
         return None
 
-    # --------------------------------------------------- Audio Deduplication
-    def evaluate_audio_transcript(self, transcript: str, force_refresh: bool = False) -> bool:
-        """Evaluate if an incoming audio transcript is a genuine new question.
+    # --------------------------------------------------- Audio Deduplication & Self-Voice Isolation
+    _CALL_LOGISTICS_RE = re.compile(
+        r"^(?:(?:uh+|um+|ah+|hmm+|yeah+|yes+|no+|ok(?:ay)?|sure|right|alright|thanks?|thank\s+you(?:\s+(?:so|very)\s+much)?|got\s+it|makes\s+sense|sounds\s+good|hello|hi|hey)[,\.\!\?\s]*)+$|"
+        r"^(?:(?:hello|hi|hey)(?:\s+(?:everyone|there))?(?:[,\s]+(?:can\s+you\s+hear\s+me|am\s+i\s+audible))?|"
+        r"can\s+you\s+hear\s+me|am\s+i\s+audible|you\s+are\s+audible|i\s+can\s+hear\s+you|"
+        r"let\s+me\s+(?:share\s+my\s+screen|check(?:\s+that)?|think(?:\s+about\s+(?:that|it))?)|"
+        r"(?:can\s+you\s+see|is)\s+my\s+screen(?:\s+visible)?|"
+        r"give\s+me\s+(?:a|one)\s+(?:sec(?:ond)?|min(?:ute)?|moment)|"
+        r"one\s+(?:second|moment|minute)|"
+        r"good\s+(?:morning|afternoon|evening)|nice\s+to\s+meet\s+you)[\.\!\?\s]*$",
+        re.IGNORECASE,
+    )
 
-        Returns True if the LLM should answer, or False if it is a duplicate / echo.
+    _INTERVIEWER_QUESTION_RE = re.compile(
+        r"(?:\?\s*$|"
+        r"^(?:what|how|why|when|where|which|who|whom|whose|tell\s+me|explain|describe|"
+        r"walk\s+me\s+through|define|compare|contrast|list|name|"
+        r"(?:can|could|would|will|do|did|have|has|had|is|are|were|should)\s+you|"
+        r"(?:is|are)\s+there|suppose|imagine|give\s+(?:me\s+)?an?\s+example|talk\s+about)\b|"
+        r"\b(?:difference\s+between|advantages\s+of|disadvantages\s+of|trade\s*-?\s*offs?\s+(?:of|between)|"
+        r"how\s+(?:do|would|did|does|can)\s+(?:you|it|we|this|they)|what\s+(?:is|are)\s+(?:a|an|the)?)\b)",
+        re.IGNORECASE,
+    )
+
+    _CANDIDATE_SELF_ANSWER_RE = re.compile(
+        r"(?:^(?:yes|yeah|sure|actually|so|well|basically|honestly|definitely|correct)[,\s]+(?:i|we|my|in\s+my|at\s+my)\b|"
+        r"\b(?:in\s+my\s+(?:previous|current|last|recent)\s+(?:role|project|company|job|team)|"
+        r"at\s+my\s+(?:previous|current|last)\s+company|"
+        r"i\s+(?:have\s+)?(?:worked\s+on|worked\s+with|implemented|architected|designed|built|created|"
+        r"led|managed|handled|resolved|optimized|migrated|configured|developed|used|would\s+say)|"
+        r"we\s+(?:used|implemented|built|migrated|configured|deployed|achieved|reduced)|"
+        r"my\s+(?:approach|responsibility|role|experience|goal|priority)\s+(?:was|is)|"
+        r"let\s+me\s+explain\s+(?:what|how)\s+i)\b)",
+        re.IGNORECASE,
+    )
+
+    _CALL_LOGISTICS_PHRASES_RE = re.compile(
+        r"\b(?:can\s+you\s+hear\s+me|am\s+i\s+audible|you\s+are\s+audible|i\s+can\s+hear\s+you|"
+        r"let\s+me\s+(?:share\s+my\s+screen|check\s+that|think\s+about\s+(?:that|it))|"
+        r"(?:can\s+you\s+see|is)\s+my\s+screen(?:\s+visible)?|"
+        r"give\s+me\s+(?:a|one)\s+(?:sec(?:ond)?|min(?:ute)?|moment))\b",
+        re.IGNORECASE,
+    )
+
+    def record_generated_answer(self, answer_text: str) -> None:
+        """Record Budie's suggested answer so reading/paraphrasing it aloud is ignored as self-voice."""
+        if not answer_text or not answer_text.strip():
+            return
+        norm_ans = self.normalize_text(answer_text)
+        words = {w for w in re.findall(r"[a-z0-9]{4,}", norm_ans) if w not in {"that", "this", "with", "from", "have", "were", "when", "what", "will", "your"}}
+        if not words:
+            return
+        now = time.time()
+        self._recent_generated_answers = [
+            (ts, txt, ws) for ts, txt, ws in self._recent_generated_answers if now - ts < 120.0
+        ]
+        self._recent_generated_answers.append((now, norm_ans, words))
+        if len(self._recent_generated_answers) > 6:
+            self._recent_generated_answers.pop(0)
+
+    def is_self_voice_or_non_question(self, transcript: str) -> Tuple[bool, str]:
+        """Return (True, reason) if transcript is candidate's own speech / small-talk, NOT an interviewer question."""
+        clean = transcript.strip()
+        if not clean:
+            return True, "empty"
+
+        # 1. Drop call logistics, mic checks, and filler acknowledgements
+        if self._CALL_LOGISTICS_RE.match(clean):
+            return True, "call logistics / acknowledgement"
+        if len(clean.split()) <= 14 and self._CALL_LOGISTICS_PHRASES_RE.search(clean):
+            return True, "call logistics phrase"
+
+        # 2. Drop candidate speaking/paraphrasing Budie's own generated answer
+        now = time.time()
+        self._recent_generated_answers = [
+            (ts, txt, ws) for ts, txt, ws in self._recent_generated_answers if now - ts < 120.0
+        ]
+        norm = self.normalize_text(clean)
+        spoken_words = {w for w in re.findall(r"[a-z0-9]{4,}", norm) if w not in {"that", "this", "with", "from", "have", "were", "when", "what", "will", "your"}}
+        if len(spoken_words) >= 3 and self._recent_generated_answers:
+            for _ts, _ans_txt, ans_words in reversed(self._recent_generated_answers):
+                overlap_cnt = len(spoken_words & ans_words)
+                ratio = overlap_cnt / max(1, len(spoken_words))
+                # If >= 45% of meaningful spoken words match Budie's active answer and it's not a sharp short question
+                if ratio >= 0.45 and overlap_cnt >= 3 and not clean.rstrip().endswith("?"):
+                    return True, f"matches active AI answer ({ratio:.0%} word overlap)"
+
+        # 3. Allow genuine interviewer questions/prompts
+        has_question_cue = bool(self._INTERVIEWER_QUESTION_RE.search(clean))
+        # Watch for "Can I...", "Should I..." which are candidate clarifications, unless clearly technical
+        if has_question_cue and not re.match(r"^(?:can|could|may|should)\s+i\b", clean, re.IGNORECASE):
+            return False, ""
+
+        # 4. Reject declarative candidate first-person answer narratives
+        if self._CANDIDATE_SELF_ANSWER_RE.search(clean):
+            return True, "candidate first-person answer statement"
+
+        # Reject casual short declarative chatter (< 4 words with no question cue)
+        word_list = re.findall(r"[A-Za-z0-9']+", clean)
+        if len(word_list) < 4 and not has_question_cue:
+            return True, "short casual chatter"
+
+        return False, ""
+
+    def evaluate_audio_transcript(self, transcript: str, force_refresh: bool = False) -> bool:
+        """Evaluate if an incoming audio transcript is a genuine new interviewer question.
+
+        Returns True if the LLM should answer, or False if it is self-voice, small talk, or a duplicate/echo.
         """
         clean = transcript.strip()
         if not clean:
@@ -376,6 +481,11 @@ class IntelligentAssessmentAgent:
 
         norm = self.normalize_text(clean)
         if not norm or len(norm) < 6:
+            return False
+
+        is_self, reason = self.is_self_voice_or_non_question(clean)
+        if is_self:
+            logger.info("Agent: Filtered self-voice / non-question utterance (%s): '%s'", reason, clean[:70])
             return False
 
         now = time.time()
@@ -402,6 +512,7 @@ class IntelligentAssessmentAgent:
         self._current_image_pixels = None
         self._current_image_hash = ""
         self._audio_history.clear()
+        self._recent_generated_answers.clear()
         self.solved_count = 0
         self.skipped_count = 0
         self.restored_count = 0

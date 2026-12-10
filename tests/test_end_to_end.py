@@ -293,10 +293,11 @@ class TestBudieE2E(unittest.TestCase):
         self.assertGreater(len(rendered_text), 30, "Answer pane should contain streamed answer")
         print(f"  [PASS] Streamed answer rendered in overlay: {rendered_text[:60]}...")
 
-        # Test screen solve trigger
+        # Test screen solve trigger (dry-run mock path without full-desktop OCR stall)
+        app_instance.agent = None
         app_instance._screen_solve()
         start_wait = time.time()
-        while not any(k in app_instance.overlay.answer_view.toPlainText() for k in ["B+ Tree", "Two-sum", "Correct Option", "Hash Table"]) and (time.time() - start_wait < 20.0):
+        while not any(k in app_instance.overlay.answer_view.toPlainText() for k in ["B+ Tree", "Two-sum", "Correct Option", "Hash Table"]) and (time.time() - start_wait < 10.0):
             self.app.processEvents()
             time.sleep(0.02)
 
@@ -1332,18 +1333,22 @@ class TestBudieE2E(unittest.TestCase):
         else:
             print("  [INFO] Tesseract binary not detected in standard system paths (testing fallback path).")
 
-        # 2. Test NVIDIA Provider in AppConfig
+        # 2. Test NVIDIA Provider in AppConfig (including retired model auto-migration)
+        from src.config_loader import resolve_nvidia_model
+        self.assertEqual(resolve_nvidia_model("nvidia/nemotron-3-super-120b-a12b"), "nvidia/nemotron-3.5-super-vl-120b-a12b")
+
         cfg = load_config(ROOT_DIR)
         self.assertTrue(cfg.has_nvidia_key, "NVIDIA_API_KEY should be loaded from .env")
+        self.assertEqual(cfg.llm.text_model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
         cfg.update_llm_provider(
             provider="nvidia",
-            text_model="nvidia/nemotron-3-super-120b-a12b",
+            text_model="nvidia/nemotron-3.5-super-vl-120b-a12b",
             base_url="https://integrate.api.nvidia.com/v1",
             api_key="nvapi-testkey-12345",
             save_to_disk=False,
         )
         self.assertEqual(cfg.active_provider, "nvidia")
-        self.assertEqual(cfg.llm.text_model, "nvidia/nemotron-3-super-120b-a12b")
+        self.assertEqual(cfg.llm.text_model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(cfg.provider_base_url, "https://integrate.api.nvidia.com/v1")
         self.assertEqual(cfg.provider_api_key, "nvapi-testkey-12345")
         self.assertFalse(cfg.is_mock_mode)
@@ -1353,10 +1358,10 @@ class TestBudieE2E(unittest.TestCase):
             provider="nvidia",
             base_url="https://integrate.api.nvidia.com/v1",
             api_key="nvapi-testkey-12345",
-            model="nvidia/nemotron-3-super-120b-a12b",
+            model="nvidia/nemotron-3.5-super-vl-120b-a12b",
         )
         self.assertEqual(worker.provider, "nvidia")
-        self.assertEqual(worker.model, "nvidia/nemotron-3-super-120b-a12b")
+        self.assertEqual(worker.model, "nvidia/nemotron-3.5-super-vl-120b-a12b")
         self.assertEqual(worker.base_url, "https://integrate.api.nvidia.com/v1")
         self.assertFalse(worker._mock_mode)
 
@@ -1834,6 +1839,388 @@ Option B: Steam power / भाप शक्ति
         self.assertIn("Complexity", ans_code)
 
         print("  [PASS] Adaptive explanatory behavioral STAR answers and technical responses fully verified.")
+
+    def test_27_servicenowdocs_first_live_call_speed_and_accuracy(self):
+        """Verify live calls search ServiceNowDocs first across all providers and render instant doc matches."""
+        print("\n[Test 27] Testing Document-First Live Call Search & Fast HUD Rendering...")
+        import tempfile
+        from src.document_retriever import DocumentRetriever, index_documents
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            docs_dir = root / "ServiceNowDocs" / "markdown"
+            docs_dir.mkdir(parents=True)
+            (docs_dir / "glideajax-client-api.md").write_text(
+                "---\n"
+                "title: GlideAjax Client API\n"
+                "description: GlideAjax enables client scripts to execute asynchronous server-side Script Includes.\n"
+                "keywords: [GlideAjax, Client Script, Script Include, getXMLAnswer]\n"
+                "---\n\n"
+                "# GlideAjax Client API\n\n"
+                "Use GlideAjax with getXMLAnswer() to asynchronously call a client-callable Script Include from a Client Script.\n",
+                encoding="utf-8",
+            )
+            index_path = root / "data" / "servicenow_docs.sqlite3"
+            index_documents(docs_dir, index_path)
+
+            cfg = load_config(ROOT_DIR)
+            cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+            cfg.target_window = ""
+            app_instance = Application(cfg)
+            # Attach isolated temp index retriever (verifying provider-agnostic initialization + wiring)
+            app_instance.document_retriever = DocumentRetriever(index_path, top_k=2, max_context_chars=3000)
+            app_instance._configure_ui()
+            app_instance.overlay.show()
+
+            # Simulate live interviewer question arriving
+            t0 = time.monotonic()
+            app_instance._on_final_transcript("How do you use GlideAjax in a Client Script?")
+
+            start_wait = time.time()
+            while (
+                not app_instance.overlay._current_doc_context
+                or "GlideAjax" not in app_instance.overlay.answer_view.toPlainText()
+            ) and (time.time() - start_wait < 5.0):
+                self.app.processEvents()
+                time.sleep(0.01)
+
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertIn("GlideAjax", app_instance.overlay._current_doc_context)
+            rendered = app_instance.overlay.answer_view.toPlainText()
+            self.assertNotIn("ServiceNowDocs", rendered)
+            self.assertNotIn("Instant Match", rendered)
+            self.assertIn("GlideAjax", rendered)
+            app_instance.shutdown()
+            app_instance.overlay.close()
+            print(f"  [PASS] Live call matched ServiceNowDocs first & rendered answer in {elapsed_ms:.1f}ms.")
+
+    def test_28_fast_live_call_adaptive_vad_and_progressive_transcription(self):
+        """Verify adaptive noise-floor VAD (soft calls + line hum), max-utterance boundary, trailing silence trimming, and Analyze Call preservation."""
+        print("\n[Test 28] Testing Fast Live Call Adaptive VAD & Progressive Extraction...")
+
+        # 1. Soft call volume (rms ~ 0.0055, previously missed by static 0.012 threshold)
+        q1: "queue.Queue[object]" = queue.Queue()
+        worker1 = AudioCaptureWorker(audio_queue=q1, sample_rate=16000, frame_duration=0.15, silence_duration=0.55, rms_threshold=0.012)
+        soft_voice = (0.008 * np.sin(2 * np.pi * 300 * np.linspace(0, 1, 2400))).astype(np.float32)  # rms ~ 0.0056
+        worker1._process_frame(soft_voice)
+        self.assertTrue(worker1.is_speech if hasattr(worker1, "is_speech") else worker1.is_speaking, "Soft call audio (~0.0056 RMS) must be detected cleanly")
+
+        # 2. High comfort noise / line hum after loud speech still triggers END_OF_QUESTION
+        q2: "queue.Queue[object]" = queue.Queue()
+        worker2 = AudioCaptureWorker(audio_queue=q2, sample_rate=16000, frame_duration=0.15, silence_duration=0.1, rms_threshold=0.015)
+        loud_voice = (0.12 * np.sin(2 * np.pi * 400 * np.linspace(0, 1, 2400))).astype(np.float32)  # rms ~ 0.085
+        line_hum = (0.016 * np.sin(2 * np.pi * 60 * np.linspace(0, 1, 2400))).astype(np.float32)  # rms ~ 0.011 (near floor)
+        worker2._process_frame(loud_voice)
+        self.assertTrue(worker2.is_speaking)
+        worker2._process_frame(line_hum)
+        time.sleep(0.15)
+        worker2._process_frame(line_hum)
+        items2 = []
+        while not q2.empty():
+            items2.append(q2.get_nowait())
+        self.assertIn(END_OF_QUESTION, items2, "Adaptive drop-off must emit END_OF_QUESTION even over persistent line hum")
+
+        # 3. Max continuous utterance guard flushes boundary without requiring dead silence
+        q3: "queue.Queue[object]" = queue.Queue()
+        worker3 = AudioCaptureWorker(audio_queue=q3, max_utterance_seconds=0.1)
+        worker3._process_frame(loud_voice)
+        time.sleep(0.15)
+        worker3._process_frame(loud_voice)
+        items3 = []
+        while not q3.empty():
+            items3.append(q3.get_nowait())
+        self.assertIn(END_OF_QUESTION, items3, "Max utterance guard must flush boundary on nonstop monologue")
+
+        # 4. Whisper trailing silence trimming reduces excess dead frames while preserving speech tail
+        chunks = [
+            AudioChunk(pcm_bytes=b"\x01\x00" * 1000, rms=0.05, is_speech=True),
+            AudioChunk(pcm_bytes=b"\x00\x00" * 1000, rms=0.001, is_speech=False),
+            AudioChunk(pcm_bytes=b"\x00\x00" * 1000, rms=0.001, is_speech=False),
+            AudioChunk(pcm_bytes=b"\x00\x00" * 1000, rms=0.001, is_speech=False),
+            AudioChunk(pcm_bytes=b"\x00\x00" * 1000, rms=0.001, is_speech=False),
+        ]
+        trimmed_audio = TranscriberWorker._chunks_to_float_audio(chunks, max_trailing_silence_chunks=1)
+        self.assertEqual(trimmed_audio.size, 2000, "Excess trailing silence chunks beyond limit must be trimmed")
+
+        # 5. Analyze Call preserves existing caption rather than overwriting with Awaiting...
+        mock_cfg = load_config(ROOT_DIR)
+        mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        mock_cfg.target_window = ""
+        app = Application(mock_cfg)
+        app._configure_ui()
+        app.overlay.caption_label.setText("🎙 Explain B-Tree vs Hash indexing in databases.")
+        app._analyze_media()
+
+        start_wait = time.time()
+        while not app.overlay.answer_view.toPlainText().strip() and (time.time() - start_wait < 4.0):
+            self.app.processEvents()
+            time.sleep(0.01)
+
+        self.assertEqual(app._active_question, "Explain B-Tree vs Hash indexing in databases.")
+        app.shutdown()
+        app.overlay.close()
+        print("  [PASS] Adaptive VAD, noise/hum recovery, monologue flush, silence trimming, and live caption preservation verified.")
+
+    def test_29_conversation_history_list_db_and_enhanced_voice(self):
+        """Verify whole conversation history list in overlay, SQLite database persistence/search, and enhanced voice preprocessing."""
+        print("\n[Test 29] Testing Whole Conversation History List, SQLite Persistence & Enhanced Voice...")
+        import tempfile
+        from src.conversation_store import ConversationStore
+        from src.transcriber import preprocess_call_audio, get_shared_whisper_model
+        from src.ui_overlay import ConversationHistoryDialog
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db_path = Path(tmp_dir) / "conv_test.sqlite3"
+            store = ConversationStore(db_path)
+
+            # 1. Simulate multi-turn conversation persisted across Application workflow
+            mock_cfg = load_config(ROOT_DIR)
+            mock_cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+            mock_cfg.target_window = ""
+            app = Application(mock_cfg)
+            app.conversation_store.close()
+            app.conversation_store = store
+            app._persist_mock_turns = True
+            app.conversation_store.start_session("ServiceNow Interview Call")
+            app._configure_ui()
+            app.overlay.show()
+
+            # Turn 1
+            app._on_final_transcript("How would you design a scalable URL shortener?")
+            t0 = time.time()
+            while len(store.get_session_turns()) < 1 and (time.time() - t0 < 5.0):
+                self.app.processEvents()
+                time.sleep(0.02)
+
+            # Turn 2
+            app._on_final_transcript("Tell me about a time you handled a conflict with stakeholders.")
+            t0 = time.time()
+            while len(store.get_session_turns()) < 2 and (time.time() - t0 < 5.0):
+                self.app.processEvents()
+                time.sleep(0.02)
+
+            # Turn 3 (Screen question)
+            app._on_question_detected("What is Coalesce in ServiceNow Transform Maps?")
+            app._on_screen_solved("Option C: Matching unique field during Transform Map import")
+            self.app.processEvents()
+
+            # Verify ALL 3 questions & answers appear in chronological list inside overlay!
+            full_rendered = app.overlay.answer_view.toPlainText()
+            self.assertIn("URL shortener", full_rendered, "Turn 1 must remain visible in conversation list")
+            self.assertIn("conflict with stakeholders", full_rendered, "Turn 2 must remain visible in conversation list")
+            self.assertIn("Coalesce", full_rendered, "Turn 3 must appear alongside prior turns")
+            self.assertIn("#1", full_rendered)
+            self.assertIn("#2", full_rendered)
+            self.assertIn("#3", full_rendered)
+
+            # Verify database persistence across reopen
+            saved_turns = store.get_session_turns()
+            self.assertEqual(len(saved_turns), 3)
+            store.close()
+
+            reopened_store = ConversationStore(db_path)
+            sessions = reopened_store.list_sessions()
+            self.assertEqual(len(sessions), 1)
+            self.assertEqual(sessions[0]["turn_count"], 3)
+            search_hits = reopened_store.search_turns("Coalesce")
+            self.assertEqual(len(search_hits), 1)
+            self.assertIn("Option C", search_hits[0].answer)
+
+            # Verify Clear List button empties current list while preserving saved DB sessions
+            self.assertIsNotNone(app.overlay.btn_clear)
+            prev_session_id = store.active_session_id
+            app.overlay.btn_clear.click()
+            self.app.processEvents()
+            self.assertEqual(app.overlay.answer_view.toPlainText(), "")
+            self.assertEqual(len(app.overlay._conversation_turns), 0)
+            self.assertNotEqual(store.active_session_id, prev_session_id)
+            store.close()
+            hist_dlg = ConversationHistoryDialog(reopened_store)
+            hist_dlg.txt_search.setText("URL shortener")
+            self.app.processEvents()
+            self.assertIn("URL shortener", hist_dlg.detail_view.toPlainText())
+            hist_dlg.close()
+
+            app._on_load_history_session(reopened_store.get_session_turns(sessions[0]["id"]))
+            reloaded_text = app.overlay.answer_view.toPlainText()
+            self.assertIn("URL shortener", reloaded_text)
+            self.assertIn("Coalesce", reloaded_text)
+
+            reopened_store.close()
+            app.shutdown()
+            app.overlay.close()
+
+        # 2. Verify audio signal cleanup (DC offset removal, rumble filter & quiet speech AGC normalization)
+        t = np.linspace(0, 1.0, 16000, endpoint=False, dtype=np.float32)
+        quiet_voice_with_dc_and_hum = (
+            0.05  # DC offset
+            + 0.02 * np.sin(2 * np.pi * 25 * t)  # sub-bass rumble
+            + 0.02 * np.sin(2 * np.pi * 440 * t)  # quiet caller speech
+        ).astype(np.float32)
+        cleaned = preprocess_call_audio(quiet_voice_with_dc_and_hum, sample_rate=16000)
+        self.assertLess(abs(float(np.mean(cleaned))), 0.01, "DC offset must be removed")
+        self.assertGreater(float(np.max(np.abs(cleaned))), 0.50, "Quiet remote call speech must be boosted cleanly")
+
+        # 3. Verify incomplete mid-sentence fragment guard + safe Whisper cache fallback
+        self.assertTrue(TranscriberWorker._looks_incomplete_fragment("What is the difference between"))
+        self.assertFalse(TranscriberWorker._looks_incomplete_fragment("What is GlideAjax?"))
+        wm = get_shared_whisper_model("base")
+        self.assertIsNotNone(wm, "Locally cached Whisper 'base' model must load cleanly")
+
+        print("  [PASS] Whole conversation history list, SQLite DB storage, search, and enhanced voice verified.")
+
+    def test_30_self_voice_suppression_and_question_intent_filter(self):
+        """Verify physical mic self-voice sidetone gate, answer-echo suppression, and candidate-speech filtering."""
+        print("\n[Test 30] Testing Self-Voice Suppression & Interviewer Question Intent Filter...")
+        from src.audio_capture import DISCARD_UTTERANCE
+
+        # 1. Hardware sidetone gate: local user speaking on mic must NOT enqueue loopback sidetone
+        q: "queue.Queue[object]" = queue.Queue()
+        worker = AudioCaptureWorker(audio_queue=q, sample_rate=16000, frame_duration=0.15)
+        voice_frame = (0.04 * np.sin(2 * np.pi * 350 * np.linspace(0, 1, 2400))).astype(np.float32)  # rms ~ 0.028
+
+        # Candidate speaks (high local mic_rms=0.06 alongside loopback sidetone rms=0.028) -> suppressed!
+        worker._process_frame(voice_frame, mic_rms=0.06)
+        self.assertFalse(worker.is_speaking, "Self-voice sidetone must NOT trigger speaking state")
+        self.assertTrue(q.empty(), "Self-voice sidetone chunks must NOT enter transcription queue")
+
+        # 1b. If 1-frame bleed happened before local mic spikes -> DISCARD_UTTERANCE
+        q2: "queue.Queue[object]" = queue.Queue()
+        worker_bleed = AudioCaptureWorker(audio_queue=q2, sample_rate=16000, frame_duration=0.15)
+        worker_bleed._process_frame(voice_frame, mic_rms=0.0005)
+        self.assertTrue(worker_bleed.is_speaking)
+        worker_bleed._process_frame(voice_frame, mic_rms=0.07)
+        items = []
+        while not q2.empty():
+            items.append(q2.get_nowait())
+        self.assertIn(DISCARD_UTTERANCE, items, "Brief sidetone before mic spike must emit DISCARD_UTTERANCE")
+        self.assertNotIn(END_OF_QUESTION, items)
+
+        # 2. Agent answer-echo & candidate first-person speech filtering
+        agent = IntelligentAssessmentAgent()
+        generated = (
+            "⚡ Direct Answer: At CloudScale Systems, our payment pipeline had latency spikes "
+            "above 420ms under 15,000 requests per second, so I deployed Redis caching and Kafka."
+        )
+        agent.record_generated_answer(generated)
+
+        # Reading / paraphrasing own answer aloud -> filtered!
+        self.assertFalse(
+            agent.evaluate_audio_transcript(
+                "In my role at CloudScale Systems our payment pipeline had latency spikes above 420ms so I deployed Redis caching."
+            ),
+            "Reading generated answer aloud must be ignored",
+        )
+        # Candidate first-person statement / answer -> filtered!
+        self.assertFalse(
+            agent.evaluate_audio_transcript(
+                "In my current project I implemented Business Rules and Script Includes for ServiceNow approvals."
+            ),
+            "Candidate 1st-person narrative must be ignored",
+        )
+        # Candidate call logistics / small talk -> filtered!
+        self.assertFalse(agent.evaluate_audio_transcript("Hello, can you hear me?"))
+        self.assertFalse(agent.evaluate_audio_transcript("Give me one second, let me share my screen."))
+        self.assertFalse(agent.evaluate_audio_transcript("Yeah, okay, thank you."))
+
+        # 3. Real interviewer questions -> MUST pass cleanly!
+        self.assertTrue(agent.evaluate_audio_transcript("How does GlideAjax differ from GlideRecord in ServiceNow?"))
+        self.assertTrue(agent.evaluate_audio_transcript("Tell me about a time you resolved a production outage."))
+        self.assertTrue(agent.evaluate_audio_transcript("Explain the difference between before and after Business Rules"))
+
+        print("  [PASS] Self-voice hardware sidetone gate, answer-echo suppression, and intent filter verified.")
+
+    def test_31_manual_question_smooth_scroll_and_no_mid_speech_cutoff(self):
+        """Verify manual question input, jump-free streaming scroll, and anti-cutoff VAD/transcript guards."""
+        print("\n[Test 31] Testing Manual Question Input, Smooth Scroll Pinning & Anti-Cutoff Speech VAD...")
+        from src.config_loader import UIConfig
+
+        cfg = load_config(ROOT_DIR / "config.json")
+        self.assertGreaterEqual(cfg.audio.silence_duration, 1.2)
+
+        # 1. Manual question entry UI & signal emission
+        overlay = OverlayWindow(UIConfig(stealth=False))
+        overlay.show()
+        self.app.processEvents()
+        emitted_manual: list[str] = []
+        overlay.request_manual_question.connect(emitted_manual.append)
+
+        overlay.txt_manual_question.setText("  What is a Script Include in ServiceNow?  ")
+        overlay.btn_ask_manual.click()
+        self.app.processEvents()
+
+        self.assertEqual(emitted_manual, ["What is a Script Include in ServiceNow?"])
+        self.assertEqual(overlay.txt_manual_question.text(), "")
+
+        overlay.set_answer_header("What is a Script Include in ServiceNow?", source_type="manual")
+        self.assertIn("Manual", overlay.answer_view.toPlainText())
+
+        # 2. Smooth scroll pinning while tokens stream (no jumping when reading)
+        long_para = " ".join(f"Sentence number {i} explains ServiceNow architecture clearly." for i in range(1, 25))
+        for idx in range(1, 5):
+            overlay.set_answer_header(f"Previous Question {idx}?", source_type="call")
+            overlay.set_answer(long_para)
+        overlay.set_answer_header("Active Streaming Question?", source_type="call")
+        overlay.append_answer_token("Start of active answer. ")
+        self.app.processEvents()
+
+        sb = overlay.answer_view.verticalScrollBar()
+        self.assertGreater(sb.maximum(), 100, "Answer view must be scrollable for scroll-pinning test")
+        target_scroll = max(20, sb.maximum() // 3)
+        sb.setValue(target_scroll)
+        self.app.processEvents()
+        pinned_before = sb.value()
+
+        # Stream many tokens past old 120-char jump threshold and ensure scroll does NOT jump away
+        for chunk in [
+            "First we analyze the root cause carefully. ",
+            "Second we isolate the Script Include execution path and check GlideAjax parameters. ",
+            "Third we validate ACL rules and Client Script behavior across service portal forms. ",
+            "Finally we deploy via scoped Update Set with automated ATF regression tests. ",
+        ]:
+            overlay.append_answer_token(chunk)
+        self.app.processEvents()
+
+        self.assertEqual(
+            sb.value(),
+            pinned_before,
+            "Streaming tokens must NOT jump the user's scroll position while reading",
+        )
+        overlay.close()
+
+        # 3. Anti-cutoff audio capture VAD & incomplete fragment guard
+        q: "queue.Queue[object]" = queue.Queue()
+        worker = AudioCaptureWorker(audio_queue=q, sample_rate=16000)
+        self.assertGreaterEqual(worker.silence_duration, 1.2)
+        self.assertGreaterEqual(worker.max_utterance_seconds, 20.0)
+
+        t = np.linspace(0, 0.15, 2400, dtype=np.float32)
+        loud_syllable = (0.35 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+        softer_syllable = (0.015 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+        quiet_breath = np.zeros(2400, dtype=np.float32)
+
+        # Loud word followed by softer trailing speech + 0.75s breath pause must stay in ONE utterance
+        worker._process_frame(loud_syllable, mic_rms=0.0)
+        worker._process_frame(softer_syllable, mic_rms=0.0)
+        self.assertTrue(worker.is_speaking, "Softer continuation after loud word must stay speaking")
+        for _ in range(5):  # 5 * 0.15s = 0.75s breath pause (< 1.25s silence_duration)
+            worker._process_frame(quiet_breath, mic_rms=0.0)
+
+        queued = []
+        while not q.empty():
+            queued.append(q.get_nowait())
+        self.assertNotIn(END_OF_QUESTION, queued, "Brief 0.75s breath pause must NOT cut interviewer mid-question")
+
+        # Multi-word incomplete clause guard (> 6 words ending in conjunction or comma)
+        self.assertTrue(
+            TranscriberWorker._looks_incomplete_fragment(
+                "Can you walk me through how you configured Business Rules and"
+            )
+        )
+        self.assertTrue(TranscriberWorker._looks_incomplete_fragment("In your ServiceNow project,"))
+        self.assertFalse(TranscriberWorker._looks_incomplete_fragment("What is a Business Rule?"))
+
+        print("  [PASS] Manual question bar, jump-free scroll pinning, and anti-cutoff VAD verified.")
 
 
 if __name__ == "__main__":

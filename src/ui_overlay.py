@@ -18,12 +18,14 @@ import time
 import zipfile
 import concurrent.futures
 import xml.etree.ElementTree as ET
+from datetime import datetime
 from pathlib import Path
 from typing import Optional, List
 
 from PyQt6.QtCore import Qt, QPoint, QRect, QTimer, pyqtSignal, pyqtSlot, QThread, QObject, QUrl, QEvent
 from PyQt6.QtGui import QColor, QFont, QPalette, QDesktopServices, QCursor
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -33,12 +35,15 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSplitter,
     QTabWidget,
     QTextBrowser,
     QVBoxLayout,
@@ -959,10 +964,10 @@ class CareerContextDialog(QWidget):
                 self.btn_get_free_key.setText("🔑 Get NVIDIA Key")
                 self.btn_get_free_key.show()
                 nvidia_models = [
-                    "nvidia/nemotron-3-super-120b-a12b",
-                    "meta/llama-3.3-70b-instruct",
-                    "deepseek-ai/deepseek-r1",
-                    "mistralai/mistral-large-2-instruct",
+                    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                    "nvidia/nemotron-3.5-lightning-30b-a3b",
+                    "nvidia/nemotron-3.5-bolt-e4b",
+                    "mistralai/mistral-large-4-1t-a52b",
                 ]
                 self.combo_cloud_presets.addItems(nvidia_models)
                 self.txt_cloud_model.setText(
@@ -1159,7 +1164,7 @@ class CareerContextDialog(QWidget):
             api_key = self.txt_cloud_key.text().strip()
         elif p_idx == 7:
             provider = "nvidia"
-            model = self.txt_cloud_model.text().strip() or "nvidia/nemotron-3-super-120b-a12b"
+            model = self.txt_cloud_model.text().strip() or "nvidia/nemotron-3.5-super-vl-120b-a12b"
             base_url = self.txt_cloud_base.text().strip() or "https://integrate.api.nvidia.com/v1"
             api_key = self.txt_cloud_key.text().strip()
         else:
@@ -1239,12 +1244,200 @@ class CareerContextDialog(QWidget):
         super().closeEvent(event)
 
 
+class ConversationHistoryDialog(QDialog):
+    """Searchable database browser for past and ongoing call/test Q&A sessions."""
+
+    load_session_requested = pyqtSignal(list)
+
+    def __init__(self, store, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.store = store
+        self.setWindowTitle("Budie — Saved Conversation History")
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.resize(780, 520)
+        self.setStyleSheet(
+            "QDialog { background: #141418; color: #e4e4e7; }"
+            "QListWidget { background: #1c1c22; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 6px; padding: 4px; }"
+            "QListWidget::item:selected { background: #312e81; color: white; border-radius: 4px; }"
+            "QTextBrowser { background: #18181d; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 6px; padding: 8px; }"
+            "QLineEdit { background: #1c1c22; color: #f4f4f5; border: 1px solid #3f3f46; border-radius: 4px; padding: 6px 8px; }"
+            "QPushButton { background: #27272a; color: #e4e4e7; border: 1px solid #3f3f46; border-radius: 5px; padding: 6px 12px; font-weight: bold; }"
+            "QPushButton:hover { background: #3f3f46; }"
+        )
+        self._current_turns: list = []
+        self._build_ui()
+        self._refresh_sessions()
+
+    def _build_ui(self) -> None:
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+
+        top_row = QHBoxLayout()
+        self.txt_search = QLineEdit()
+        self.txt_search.setPlaceholderText("🔍 Search all saved questions, answers, or ServiceNowDocs...")
+        self.txt_search.textChanged.connect(self._on_search_changed)
+        top_row.addWidget(self.txt_search, 1)
+
+        btn_refresh = QPushButton("↻ Refresh")
+        btn_refresh.clicked.connect(self._refresh_sessions)
+        top_row.addWidget(btn_refresh)
+        layout.addLayout(top_row)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.session_list = QListWidget()
+        self.session_list.setMinimumWidth(230)
+        self.session_list.currentRowChanged.connect(self._on_session_selected)
+        splitter.addWidget(self.session_list)
+
+        self.detail_view = QTextBrowser()
+        self.detail_view.setOpenExternalLinks(False)
+        splitter.addWidget(self.detail_view)
+        splitter.setSizes([250, 520])
+        layout.addWidget(splitter, 1)
+
+        btn_row = QHBoxLayout()
+        self.btn_load_overlay = QPushButton("📥 Load into Overlay")
+        self.btn_load_overlay.setStyleSheet(
+            "QPushButton { background: #4f46e5; color: white; border: none; border-radius: 5px; padding: 6px 14px; font-weight: bold; }"
+            "QPushButton:hover { background: #4338ca; }"
+        )
+        self.btn_load_overlay.clicked.connect(self._load_selected_into_overlay)
+
+        self.btn_copy = QPushButton("📋 Copy Markdown")
+        self.btn_copy.clicked.connect(self._copy_markdown)
+
+        self.btn_delete = QPushButton("🗑 Delete Session")
+        self.btn_delete.setStyleSheet(
+            "QPushButton { background: #3f1d24; color: #fca5a5; border: 1px solid #7f1d1d; border-radius: 5px; padding: 6px 12px; font-weight: bold; }"
+            "QPushButton:hover { background: #991b1b; color: white; }"
+        )
+        self.btn_delete.clicked.connect(self._delete_selected)
+
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.close)
+
+        btn_row.addWidget(self.btn_load_overlay)
+        btn_row.addWidget(self.btn_copy)
+        btn_row.addWidget(self.btn_delete)
+        btn_row.addStretch()
+        btn_row.addWidget(btn_close)
+        layout.addLayout(btn_row)
+
+    def _refresh_sessions(self) -> None:
+        self.session_list.clear()
+        if self.store is None:
+            return
+        sessions = self.store.list_sessions(limit=50)
+        for sess in sessions:
+            label = f"{sess['title'][:45]}\n({sess['turn_count']} Q&A · {sess['updated_at']})"
+            item = QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, sess["id"])
+            self.session_list.addItem(item)
+        if self.session_list.count() > 0:
+            self.session_list.setCurrentRow(0)
+        else:
+            self._current_turns = []
+            self.detail_view.setHtml("<div style='color:#9ca3af;padding:12px;'>No conversation history saved yet.</div>")
+
+    def _on_search_changed(self, text: str) -> None:
+        if self.store is None:
+            return
+        q = text.strip()
+        if not q:
+            self._on_session_selected(self.session_list.currentRow())
+            return
+        turns = self.store.search_turns(q, limit=50)
+        self._current_turns = turns
+        self._render_turns(turns, heading=f"Search matches for '{q}' ({len(turns)})")
+
+    def _on_session_selected(self, row: int) -> None:
+        if self.store is None or row < 0:
+            return
+        if self.txt_search.text().strip():
+            return
+        item = self.session_list.item(row)
+        if item is None:
+            return
+        sid = item.data(Qt.ItemDataRole.UserRole)
+        turns = self.store.get_session_turns(session_id=sid, limit=250)
+        self._current_turns = turns
+        self._render_turns(turns)
+
+    def _render_turns(self, turns: list, heading: str = "") -> None:
+        parts = []
+        if heading:
+            parts.append(f"<div style='color:#38bdf8;font-weight:bold;margin-bottom:8px;'>{html.escape(heading)}</div>")
+        for idx, t in enumerate(turns, start=1):
+            src = getattr(t, "source_type", "call")
+            badge = "✍️ Manual" if src == "manual" else ("📞 Call" if src == "call" else "📝 Test")
+            ts = html.escape(getattr(t, "created_at", ""))
+            parts.append(
+                f"<div style='margin-bottom:12px;padding:8px 10px;background:rgba(255,255,255,0.03);"
+                f"border-left:3px solid #6366f1;border-radius:5px;'>"
+                f"<div style='color:#9ca3af;font-size:10px;margin-bottom:3px;'>#{idx} · {badge} · {ts}</div>"
+                f"<div style='color:#818cf8;font-weight:bold;font-size:13px;margin-bottom:5px;'>Q: {html.escape(t.question)}</div>"
+            )
+            parts.append(f"{markdown_to_html(t.answer)}</div>")
+        if not parts:
+            parts.append("<div style='color:#9ca3af;padding:12px;'>No matching turns found.</div>")
+        self.detail_view.setHtml("".join(parts))
+
+    def _load_selected_into_overlay(self) -> None:
+        if self._current_turns:
+            self.load_session_requested.emit(list(self._current_turns))
+            self.close()
+
+    def _copy_markdown(self) -> None:
+        if not self._current_turns:
+            return
+        md_lines = []
+        for idx, t in enumerate(self._current_turns, start=1):
+            md_lines.append(f"### #{idx} [{getattr(t, 'created_at', '')}] {t.question}")
+            md_lines.append(t.answer)
+            md_lines.append("")
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText("\n".join(md_lines))
+
+    def _delete_selected(self) -> None:
+        if self.store is None:
+            return
+        row = self.session_list.currentRow()
+        if row < 0:
+            return
+        item = self.session_list.item(row)
+        if item is None:
+            return
+        sid = item.data(Qt.ItemDataRole.UserRole)
+        self.store.delete_session(sid)
+        self._refresh_sessions()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._refresh_sessions()
+        try:
+            hwnd = int(self.winId())
+            if hwnd:
+                set_window_display_affinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+                add_extended_styles(hwnd, WS_EX_TOOLWINDOW)
+        except Exception:
+            pass
+
+
 class OverlayWindow(QMainWindow):
     """The main frameless, stealth overlay window."""
 
     request_context_dialog = pyqtSignal()
+    request_history_dialog = pyqtSignal()
     request_analyze_media = pyqtSignal()
     request_screen_solve = pyqtSignal()
+    request_manual_question = pyqtSignal(str)
+    history_cleared = pyqtSignal()
 
     def __init__(self, ui_config: UIConfig, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -1278,8 +1471,13 @@ class OverlayWindow(QMainWindow):
         self._analyze_test_active = False
         self._compact_mode = False
         self._last_resume_text = ""
+        self._conversation_turns: list[dict] = []
         self._current_question: str = ""
+        self._current_doc_context: str = ""
         self._current_answer: str = ""
+        self._current_source_type: str = "call"
+        self._current_timestamp: str = ""
+        self._active_turn_committed: bool = False
         self._build_ui()
         self._apply_window_flags()
         self._apply_style()
@@ -1381,6 +1579,19 @@ class OverlayWindow(QMainWindow):
             "Toggle: Mouse clicks pass directly through to the window underneath (Ctrl+Shift+X)"
         )
 
+        # Clear current conversation list button
+        self.btn_clear = QPushButton("🧹 Clear")
+        self.btn_clear.setObjectName("btnClear")
+        self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_clear.setStyleSheet(
+            "QPushButton { background: #27272a; color: #a1a1aa; border: 1px solid #3f3f46; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 10px; } "
+            "QPushButton:hover { background: #ef4444; color: white; border-color: #dc2626; }"
+        )
+        self.btn_clear.setToolTip("Clear current displayed list of questions & answers (keeps DB archive) (Ctrl+Shift+C)")
+        self.btn_clear.clicked.connect(self.clear)
+
         # Context button
         self.btn_settings = QPushButton("⚙ Resume & AI")
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1391,6 +1602,18 @@ class OverlayWindow(QMainWindow):
             "QPushButton:hover { background: #3b82f6; color: white; }"
         )
         self.btn_settings.clicked.connect(self.request_context_dialog.emit)
+
+        # History database viewer button
+        self.btn_history = QPushButton("📜 History")
+        self.btn_history.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_history.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_history.setStyleSheet(
+            "QPushButton { background: #27272a; color: #a1a1aa; border: 1px solid #3f3f46; "
+            "border-radius: 4px; padding: 2px 8px; font-size: 10px; } "
+            "QPushButton:hover { background: #3b82f6; color: white; }"
+        )
+        self.btn_history.setToolTip("Open saved conversation history database (sessions, Q&A search, export)")
+        self.btn_history.clicked.connect(self.request_history_dialog.emit)
 
         # Resume context indicator
         self.resume_label = QLabel("📄 No resume")
@@ -1448,6 +1671,8 @@ class OverlayWindow(QMainWindow):
         title_bar.addWidget(self.btn_analyze)
         title_bar.addWidget(self.btn_solve)
         title_bar.addWidget(self.btn_click_through)
+        title_bar.addWidget(self.btn_clear)
+        title_bar.addWidget(self.btn_history)
         title_bar.addWidget(self.btn_settings)
         title_bar.addWidget(self.btn_minimize)
         title_bar.addWidget(self.btn_maximize)
@@ -1481,6 +1706,37 @@ class OverlayWindow(QMainWindow):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setStyleSheet("background: transparent; border: none;")
         root.addWidget(scroll, 1)
+
+        # --- Manual Question Input Bar ---
+        manual_bar = QHBoxLayout()
+        manual_bar.setContentsMargins(0, 0, 0, 0)
+        manual_bar.setSpacing(6)
+        self.txt_manual_question = QLineEdit()
+        self.txt_manual_question.setPlaceholderText("✍️ Type a question manually and press Enter...")
+        self.txt_manual_question.setClearButtonEnabled(True)
+        self.txt_manual_question.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.txt_manual_question.setStyleSheet(
+            f"QLineEdit {{ background: rgba(255,255,255,0.06); color: {self.ui_config.text_color}; "
+            "border: 1px solid #374151; border-radius: 5px; padding: 5px 8px; font-size: 12px; }} "
+            f"QLineEdit:focus {{ border-color: {self.ui_config.accent_color}; background: rgba(255,255,255,0.09); }}"
+        )
+        self.txt_manual_question.returnPressed.connect(self.submit_manual_question)
+        self.txt_manual_question.installEventFilter(self)
+
+        self.btn_ask_manual = QPushButton("Ask")
+        self.btn_ask_manual.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_ask_manual.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_ask_manual.setToolTip("Submit manual question (also checks ServiceNowDocs first)")
+        self.btn_ask_manual.setStyleSheet(
+            f"QPushButton {{ background: {self.ui_config.accent_color}; color: white; border: none; "
+            "border-radius: 5px; padding: 5px 12px; font-size: 11px; font-weight: bold; } "
+            "QPushButton:hover { background: #6366f1; }"
+        )
+        self.btn_ask_manual.clicked.connect(self.submit_manual_question)
+
+        manual_bar.addWidget(self.txt_manual_question, 1)
+        manual_bar.addWidget(self.btn_ask_manual)
+        root.addLayout(manual_bar)
 
         # --- Hotkey hint footer ---
         self.hint_label = QLabel(
@@ -1765,7 +2021,21 @@ class OverlayWindow(QMainWindow):
                     "QPushButton:hover { background: #3b82f6; color: white; }"
                 )
 
-        # 4. Settings button
+        # 4. Clear, History & Settings buttons
+        if getattr(self, "btn_clear", None) is not None:
+            self.btn_clear.setText("🧹" if compact else "🧹 Clear")
+            self.btn_clear.setStyleSheet(
+                "QPushButton { background: #27272a; color: #a1a1aa; border: 1px solid #3f3f46; "
+                f"border-radius: 4px; padding: {pad}; font-size: {fsize}; }} "
+                "QPushButton:hover { background: #ef4444; color: white; border-color: #dc2626; }"
+            )
+        if getattr(self, "btn_history", None) is not None:
+            self.btn_history.setText("📜" if compact else "📜 History")
+            self.btn_history.setStyleSheet(
+                "QPushButton { background: #27272a; color: #a1a1aa; border: 1px solid #3f3f46; "
+                f"border-radius: 4px; padding: {pad}; font-size: {fsize}; }} "
+                "QPushButton:hover { background: #3b82f6; color: white; }"
+            )
         if getattr(self, "btn_settings", None) is not None:
             self.btn_settings.setText("⚙" if compact else "⚙ Resume & AI")
             self.btn_settings.setStyleSheet(
@@ -1862,79 +2132,215 @@ class OverlayWindow(QMainWindow):
         else:
             self.caption_label.setText("Awaiting interviewer speech...")
 
-    def _render_answer_html(self, placeholder: str = "") -> None:
-        accent = getattr(self.ui_config, "accent_color", "#4F46E5")
-        parts = []
-        if self._current_question:
-            q_disp = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", self._current_question, flags=re.IGNORECASE).strip()
+    @staticmethod
+    def _clean_q_display(question: str) -> str:
+        return re.sub(
+            r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+",
+            "",
+            question.strip(),
+            flags=re.IGNORECASE,
+        ).strip()
+
+    def _render_turn_block(
+        self,
+        index: int,
+        question: str,
+        doc_context: str,
+        answer: str,
+        source_type: str = "call",
+        timestamp: str = "",
+        accent: str = "#4F46E5",
+        is_archived: bool = False,
+        placeholder: str = "",
+        error_banner: str = "",
+    ) -> str:
+        badge = "✍️ Manual" if source_type == "manual" else ("📞 Call" if source_type == "call" else "📝 Test")
+        ts_str = f" · {html.escape(timestamp)}" if timestamp else ""
+        bg = "rgba(255,255,255,0.025)" if is_archived else "rgba(79,70,229,0.06)"
+        border_col = "#3f3f46" if is_archived else accent
+        q_color = "#a5b4fc" if is_archived else accent
+        parts = [
+            f"<div style='background:{bg};border-left:3px solid {border_col};"
+            f"border-radius:6px;padding:8px 10px;margin-bottom:10px;'>"
+        ]
+        parts.append(
+            f"<div style='color:#9ca3af;font-size:10px;font-weight:bold;margin-bottom:3px;'>"
+            f"#{index} · {badge}{ts_str}</div>"
+        )
+        if question:
+            q_disp = self._clean_q_display(question)
             parts.append(
-                f"<div style='color:{accent};font-weight:bold;font-size:13px;line-height:1.4;margin-bottom:4px;word-break:break-word;'>"
-                f"Q: {html.escape(q_disp)}</div>"
-                f"<hr style='border:none;border-top:1px solid #374151;margin:6px 0;'>"
+                f"<div style='color:{q_color};font-weight:bold;font-size:13px;line-height:1.4;"
+                f"margin-bottom:5px;word-break:break-word;'>Q: {html.escape(q_disp)}</div>"
+                f"<hr style='border:none;border-top:1px solid #374151;margin:5px 0;'>"
             )
-        if self._current_answer:
-            parts.append(markdown_to_html(self._current_answer))
+        if error_banner:
+            parts.append(error_banner)
+        if answer:
+            parts.append(markdown_to_html(answer))
         elif placeholder:
             parts.append(
                 f"<div style='color:#9ca3af;font-size:12px;font-style:italic;padding:4px 0;'>"
                 f"{placeholder}</div>"
             )
-        self.answer_view.setHtml("".join(parts))
+        parts.append("</div>")
+        return "".join(parts)
+
+    def _render_answer_html(
+        self,
+        placeholder: str = "",
+        error_banner: str = "",
+        scroll_to_active: bool = False,
+    ) -> None:
+        accent = getattr(self.ui_config, "accent_color", "#4F46E5")
         scrollbar = self.answer_view.verticalScrollBar()
-        # Keep question and first talking points visible when answering begins,
-        # or follow scrollbar if user has scrolled down into long answers
-        if not self._current_answer or len(self._current_answer) < 120:
-            scrollbar.setValue(0)
-        elif scrollbar.maximum() - scrollbar.value() < 60:
-            scrollbar.setValue(scrollbar.maximum())
+        prev_val = scrollbar.value()
+
+        parts: list[str] = []
+        # 1. Render all archived conversation turns in chronological list order
+        for idx, turn in enumerate(self._conversation_turns, start=1):
+            parts.append(
+                self._render_turn_block(
+                    index=idx,
+                    question=turn.get("question", ""),
+                    doc_context=turn.get("doc_context", ""),
+                    answer=turn.get("answer", ""),
+                    source_type=turn.get("source_type", "call"),
+                    timestamp=turn.get("timestamp", ""),
+                    accent=accent,
+                    is_archived=True,
+                )
+            )
+
+        # 2. Render active / live-streaming Q&A at the bottom
+        has_active = bool(self._current_question or self._current_answer or self._current_doc_context or error_banner)
+        if has_active:
+            active_idx = len(self._conversation_turns) + 1
+            parts.append("<a name='active_turn'></a>")
+            parts.append(
+                self._render_turn_block(
+                    index=active_idx,
+                    question=self._current_question,
+                    doc_context=self._current_doc_context,
+                    answer=self._current_answer,
+                    source_type=getattr(self, "_current_source_type", "call"),
+                    timestamp=getattr(self, "_current_timestamp", ""),
+                    accent=accent,
+                    is_archived=False,
+                    placeholder=placeholder,
+                    error_banner=error_banner,
+                )
+            )
+
+        self.answer_view.setUpdatesEnabled(False)
+        try:
+            self.answer_view.setHtml("".join(parts))
+            if scroll_to_active and has_active:
+                if self._conversation_turns:
+                    self.answer_view.scrollToAnchor("active_turn")
+                else:
+                    scrollbar.setValue(0)
+            else:
+                scrollbar.setValue(min(prev_val, scrollbar.maximum()))
+        finally:
+            self.answer_view.setUpdatesEnabled(True)
+
+    def _commit_active_turn(self) -> None:
+        """Archive current active Q&A turn into the scrollable conversation list."""
+        if getattr(self, "_active_turn_committed", False):
+            return
+        q = self._current_question.strip()
+        a = self._current_answer.strip()
+        if q and a:
+            self._conversation_turns.append({
+                "question": q,
+                "doc_context": self._current_doc_context.strip(),
+                "answer": a,
+                "source_type": getattr(self, "_current_source_type", "call"),
+                "timestamp": getattr(self, "_current_timestamp", "") or datetime.now().strftime("%H:%M:%S"),
+            })
+            self._active_turn_committed = True
+
+    def commit_current_turn(self) -> None:
+        """Mark active turn complete in the conversation list."""
+        if self._current_question.strip() and self._current_answer.strip():
+            self._commit_active_turn()
+
+    def load_conversation_turns(self, turns: list) -> None:
+        """Load saved database turns into the scrollable overlay conversation list."""
+        self._conversation_turns = []
+        self._current_question = ""
+        self._current_doc_context = ""
+        self._current_answer = ""
+        self._active_turn_committed = False
+        for t in turns:
+            q = (getattr(t, "question", "") or "").strip()
+            a = (getattr(t, "answer", "") or "").strip()
+            if not q and not a:
+                continue
+            self._conversation_turns.append({
+                "question": q,
+                "doc_context": (getattr(t, "doc_context", "") or "").strip(),
+                "answer": a,
+                "source_type": getattr(t, "source_type", "call") or "call",
+                "timestamp": str(getattr(t, "created_at", ""))[-8:],
+            })
+        self._render_answer_html()
+        sb = self.answer_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
 
     def append_answer_token(self, token: str) -> None:
+        self._active_turn_committed = False
         self._current_answer += token
         self._render_answer_html()
 
     def set_answer(self, text: str) -> None:
+        self._active_turn_committed = False
         self._current_answer = text
         self._render_answer_html()
 
     def set_answer_error(self, error_msg: str, fallback_text: str = "") -> None:
-        accent = getattr(self.ui_config, "accent_color", "#4F46E5")
         warn_html = (
             f"<div style='background:rgba(239,68,68,0.15);border:1px solid rgba(239,68,68,0.4);border-radius:4px;padding:6px 8px;margin:6px 0;color:#fca5a5;font-size:11px;'>"
             f"⚠️ <b>AI Status:</b> {html.escape(error_msg)}</div>"
         )
         if fallback_text:
             self._current_answer = fallback_text
-            ans_html = markdown_to_html(fallback_text)
-        elif self._current_answer:
-            ans_html = markdown_to_html(self._current_answer)
-        else:
-            ans_html = ""
-
-        parts = []
-        if self._current_question:
-            q_disp = re.sub(r"^(?:(?:\d+[\.\)\:\-]\s*)?(?:q(?:uestion)?|test\s*q)\s*[:\.\-]?\s*)+", "", self._current_question, flags=re.IGNORECASE).strip()
-            parts.append(
-                f"<div style='color:{accent};font-weight:bold;font-size:13px;line-height:1.4;margin-bottom:4px;word-break:break-word;'>"
-                f"Q: {html.escape(q_disp)}</div>"
-                f"<hr style='border:none;border-top:1px solid #374151;margin:6px 0;'>"
-            )
-        parts.append(warn_html)
-        if ans_html:
-            parts.append(ans_html)
-        self.answer_view.setHtml("".join(parts))
+        self._render_answer_html(error_banner=warn_html)
 
     def clear(self) -> None:
         self._pending_tokens = 0
+        self._conversation_turns = []
         self._current_question = ""
+        self._current_doc_context = ""
         self._current_answer = ""
+        self._active_turn_committed = False
         self.caption_label.setText("Awaiting interviewer speech...")
         self.answer_view.clear()
+        self.history_cleared.emit()
 
-    def set_answer_header(self, question: str) -> None:
+    def set_answer_header(self, question: str, source_type: str = "call") -> None:
+        clean_new = question.strip()
+        # Preserve previous answered turn cleanly in the scrollable conversation list
+        if self._current_question and self._current_answer:
+            self._commit_active_turn()
         self._pending_tokens = 0
-        self._current_question = question.strip()
+        self._active_turn_committed = False
+        self._current_question = clean_new
+        self._current_doc_context = ""
         self._current_answer = ""
-        self._render_answer_html(placeholder="⏳ Analyzing question & matching candidate career context...")
+        self._current_source_type = source_type
+        self._current_timestamp = datetime.now().strftime("%H:%M:%S")
+        self._render_answer_html(
+            placeholder="⏳ Generating answer...",
+            scroll_to_active=True,
+        )
+
+    def set_doc_context(self, doc_preview: str) -> None:
+        """Store retrieved doc context internally for grounding without cluttering the displayed answer."""
+        self._current_doc_context = (doc_preview or "").strip()
+        if not self._current_answer:
+            self._render_answer_html(placeholder="⏳ Generating concise answer...")
 
     # ----------------------------------------------------- Feature toggles
     def set_analyze_call_active(self, active: bool) -> None:
@@ -2213,7 +2619,51 @@ class OverlayWindow(QMainWindow):
             self.btn_maximize.setText("□")
             self.btn_maximize.setToolTip("Maximize application window")
 
+    def _set_manual_input_focus(self, active: bool) -> None:
+        """Temporarily allow Win32 focus while typing in the manual input, then restore stealth focus isolation."""
+        if _is_windows():
+            hwnd = self._native_hwnd()
+            user32 = _get_user32()
+            if hwnd and user32:
+                try:
+                    get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+                    set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+                    GWL_EXSTYLE = -20
+                    WS_EX_NOACTIVATE = 0x08000000
+                    cur = get_long(hwnd, GWL_EXSTYLE)
+                    new_style = (cur & ~WS_EX_NOACTIVATE) if active else (cur | WS_EX_NOACTIVATE)
+                    if new_style != cur:
+                        set_long(hwnd, GWL_EXSTYLE, new_style)
+                        user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020)
+                    if active and hasattr(user32, "SetForegroundWindow"):
+                        user32.SetForegroundWindow(hwnd)
+                except Exception as exc:
+                    logger.debug("Win32 manual input focus toggle error: %s", exc)
+        if active:
+            self.txt_manual_question.setFocus()
+        else:
+            self.txt_manual_question.clearFocus()
+
+    def submit_manual_question(self) -> None:
+        """Submit the manually typed question and restore focus isolation."""
+        text = self.txt_manual_question.text().strip()
+        self.txt_manual_question.clear()
+        self._set_manual_input_focus(False)
+        if text:
+            self.request_manual_question.emit(text)
+
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if watched is getattr(self, "txt_manual_question", None):
+            if event.type() == QEvent.Type.MouseButtonPress:
+                self._set_manual_input_focus(True)
+                return False
+            if event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+                self._set_manual_input_focus(False)
+                return True
+            if event.type() == QEvent.Type.FocusOut:
+                self._set_manual_input_focus(False)
+                return False
+
         if self._click_through:
             return super().eventFilter(watched, event)
 
