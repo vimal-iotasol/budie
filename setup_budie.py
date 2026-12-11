@@ -235,7 +235,9 @@ def detect_system_capabilities(root_dir: Path = ROOT_DIR) -> SystemReport:
     tess_path = find_tesseract_binary()
     ollama_ok = _check_ollama_running()
     env_exists = (root_dir / ".env").is_file()
-    docs_present = (root_dir / "ServiceNowDocs" / "markdown").is_dir() or (root_dir / "data" / "servicenow_docs.sqlite3").is_file()
+    docs_present = (root_dir / "docs").is_dir() or (root_dir / "data" / "docs.sqlite3").is_file() or any(
+        p.is_file() and "history" not in p.name for p in (root_dir / "data").glob("*.sqlite3")
+    ) if (root_dir / "data").is_dir() else False
 
     pkg_map = _probe_python_packages(active_py)
     checks: list[CheckResult] = []
@@ -376,11 +378,11 @@ def detect_system_capabilities(root_dir: Path = ROOT_DIR) -> SystemReport:
     # 9. Knowledge Base
     checks.append(CheckResult(
         key="knowledge",
-        name="Local Knowledge Base (ServiceNowDocs / Custom Docs)",
+        name="Local Knowledge Base (Indexed Custom Docs)",
         status="ready" if docs_present else "warn",
-        summary="Indexed / markdown folder detected" if docs_present else "No local docs folder detected (add PDF/DOCX/MD files later via Settings)",
+        summary="Indexed / local docs detected" if docs_present else "No local docs detected (add PDF/DOCX/MD files later via Settings)",
         detail="Optional · Document-first FTS5 search with technical acronym expansion",
-        remediation="Place .md files in ServiceNowDocs/markdown or click 'Add KB Doc' inside Budie Settings.",
+        remediation="Click 'Add KB Doc' inside Budie Settings (Ctrl+Shift+P) or configure knowledge.docs_dir in config.json.",
     ))
 
     return SystemReport(
@@ -551,7 +553,7 @@ def format_platform_guide(report: SystemReport) -> str:
         "3. AI PROVIDERS & KNOWLEDGE BASE SETUP",
         "   - Copy .env.example -> .env and enter at least one key (NVIDIA, Groq, OpenRouter, OpenAI, Anthropic)",
         "   - OR install Ollama locally (https://ollama.com) and run: ollama pull qwen2.5-coder:latest",
-        "   - Place reference docs in ServiceNowDocs/markdown/ or click 'Add KB Doc' inside Settings (Ctrl+Shift+P)",
+        "   - Click 'Add KB Doc' inside Settings (Ctrl+Shift+P) or set knowledge.docs_dir in config.json",
     ])
     return "\n".join(lines)
 

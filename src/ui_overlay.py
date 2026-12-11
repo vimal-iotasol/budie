@@ -301,6 +301,52 @@ class FileExtractWorker(QThread):
         except Exception as e:
             self.error.emit(self.target, str(e), Path(self.path).name)
 
+
+class KBIndexWorker(QThread):
+    """Background worker that indexes folders or multi-selected files into a named KB stream."""
+
+    progress = pyqtSignal(int, int, str)  # done, total, current_filename
+    indexed = pyqtSignal(str, int, int)   # stream_name, docs_added, passages_added
+    failed = pyqtSignal(str)              # error_message
+
+    def __init__(
+        self,
+        retriever,
+        stream_name: str = "",
+        folder_path: str = "",
+        file_paths: Optional[list[str]] = None,
+        parent: Optional[QObject] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.retriever = retriever
+        self.stream_name = (stream_name or "").strip()
+        self.folder_path = (folder_path or "").strip()
+        self.file_paths = list(file_paths or [])
+
+    def run(self) -> None:
+        try:
+            docs_added = 0
+            passages_added = 0
+            if self.folder_path:
+                docs_added, passages_added = self.retriever.index_directory_into_stream(
+                    self.folder_path,
+                    stream=self.stream_name,
+                    progress_callback=lambda d, t, fn: self.progress.emit(d, t, fn),
+                )
+            elif self.file_paths:
+                total = len(self.file_paths)
+                for idx, fp in enumerate(self.file_paths, start=1):
+                    self.progress.emit(idx, total, Path(fp).name)
+                    cnt = self.retriever.add_document_file(fp, stream=self.stream_name)
+                    if cnt > 0:
+                        docs_added += 1
+                        passages_added += cnt
+            self.retriever.set_active_stream(self.stream_name)
+            self.retriever.warmup()
+            self.indexed.emit(self.stream_name, docs_added, passages_added)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
 logger = logging.getLogger(__name__)
 
 # Tactical Glass HUD Design System Tokens (Light-First Default + Obsidian Dark Toggle)
@@ -590,13 +636,32 @@ class CareerContextDialog(QWidget):
     audio_settings_saved = pyqtSignal(str, float, float)  # device_name, rms_threshold, silence_duration
     window_settings_saved = pyqtSignal(str, str, bool, bool)  # target_window_title, solver_mode, auto_click_answer, concise_answer
     kb_doc_added = pyqtSignal(str)  # path to .md/.txt/.pdf/.docx file to index into knowledge base
+    kb_settings_saved = pyqtSignal(bool, str)  # enabled, active_stream
+    kb_indexed = pyqtSignal(str, int, int)     # stream_name, docs_added, passages_added
     finished = pyqtSignal(int)  # emitted when the window is closed (1 = accepted/saved, 0 = rejected)
 
     theme_changed = pyqtSignal(str)
 
-    def __init__(self, config: AppConfig, parent: Optional[QWidget] = None, theme: Optional[str] = None) -> None:
+    _KB_STREAM_PRESETS = (
+        "All Streams (Unified)",
+        "Backend & System Design",
+        "Cloud, DevOps & Kubernetes",
+        "Frontend & React / TypeScript",
+        "Python, Data & AI/ML",
+        "Java & Spring Microservices",
+        "Security & Networking",
+    )
+
+    def __init__(
+        self,
+        config: AppConfig,
+        parent: Optional[QWidget] = None,
+        theme: Optional[str] = None,
+        retriever: Optional[object] = None,
+    ) -> None:
         super().__init__(parent)
         self.config = config
+        self.retriever = retriever
         cfg_theme = str(getattr(getattr(config, "ui", None), "theme", "light") or "light").lower().strip()
         self._theme = "dark" if (theme or cfg_theme) == "dark" else "light"
         self.setWindowTitle("Budie · Settings")
@@ -620,10 +685,10 @@ class CareerContextDialog(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         # Allow the window to be freely resized by the user, like any normal
         # application window (drag any edge or corner, or use maximize).
-        self.setMinimumSize(560, 460)
-        self.resize(700, 560)
+        self.setMinimumSize(580, 480)
+        self.resize(760, 580)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        self._active_workers: list[FileExtractWorker] = []
+        self._active_workers: list = []
         self._build_ui()
         self._load_current_values()
         self.apply_theme(self._theme)
@@ -672,6 +737,10 @@ class CareerContextDialog(QWidget):
             f"QCheckBox {{ color: {t['on_surface']}; font-size: 12px; spacing: 8px; }}"
             f"QCheckBox::indicator {{ width: 16px; height: 16px; border-radius: 4px; border: 1.5px solid {t['outline']}; background: {t['surface_low']}; }}"
             f"QCheckBox::indicator:checked {{ background: {t['primary']}; border: 1.5px solid {t['primary']}; }}"
+            f"QListWidget {{ background: {t['surface_low']}; color: {t['on_surface']}; border: 1px solid {t['outline_variant']}; "
+            "border-radius: 8px; padding: 4px; outline: none; font-size: 12px; }}"
+            f"QListWidget::item {{ padding: 6px 8px; margin-bottom: 3px; border-radius: 6px; }}"
+            f"QListWidget::item:selected {{ background: {t['primary_container']}; color: {t['on_primary_container']}; font-weight: 600; }}"
             f"QScrollBar:vertical {{ background: transparent; width: 6px; margin: 2px 0; }}"
             f"QScrollBar::handle:vertical {{ background: {t['surface_highest']}; border-radius: 3px; min-height: 24px; }}"
             f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0px; }}"
@@ -738,6 +807,9 @@ class CareerContextDialog(QWidget):
             (getattr(self, "btn_load_job", None), "upload"),
             (getattr(self, "btn_refresh_audio", None), "refresh"),
             (getattr(self, "btn_refresh_windows", None), "refresh"),
+            (getattr(self, "btn_load_kb_folder", None), "upload"),
+            (getattr(self, "btn_load_kb_files", None), "file-text"),
+            (getattr(self, "btn_refresh_kb_stats", None), "refresh"),
             (getattr(self, "btn_cancel", None), ""),
         ):
             if b is not None:
@@ -756,13 +828,23 @@ class CareerContextDialog(QWidget):
             self.btn_delete_profile.setIconSize(QSize(13, 13))
             self.btn_delete_profile.setStyleSheet(danger_btn_css)
 
+        if getattr(self, "btn_delete_kb_stream", None) is not None:
+            self.btn_delete_kb_stream.setIcon(_make_svg_icon("trash", t["on_danger_container"], 13))
+            self.btn_delete_kb_stream.setIconSize(QSize(13, 13))
+            self.btn_delete_kb_stream.setStyleSheet(danger_btn_css)
+
+        if getattr(self, "btn_activate_kb_stream", None) is not None:
+            self.btn_activate_kb_stream.setIcon(_make_svg_icon("check", t["on_primary_container"], 13))
+            self.btn_activate_kb_stream.setIconSize(QSize(13, 13))
+            self.btn_activate_kb_stream.setStyleSheet(pill_btn_css)
+
         if getattr(self, "btn_save", None) is not None:
             self.btn_save.setIcon(_make_svg_icon("check", "#FFFFFF", 14))
             self.btn_save.setIconSize(QSize(14, 14))
             self.btn_save.setStyleSheet(primary_btn_css)
 
         if getattr(self, "tabs", None) is not None:
-            tab_icons = ["cpu", "user", "briefcase", "headphones", "target"]
+            tab_icons = ["cpu", "user", "briefcase", "headphones", "target", "book"]
             for i, iname in enumerate(tab_icons):
                 if i < self.tabs.count():
                     col = t["on_primary"] if i == self.tabs.currentIndex() else t["on_surface_variant"]
@@ -1202,6 +1284,103 @@ class CareerContextDialog(QWidget):
         win_layout.addStretch()
         self.tabs.addTab(tab_win, "Window")
 
+        # --- TAB 6: Knowledge Base (Stream / Area / Tech Stack Indexing) ---
+        tab_kb = QWidget()
+        kb_layout = QVBoxLayout(tab_kb)
+        kb_layout.setContentsMargins(6, 8, 6, 6)
+        kb_layout.setSpacing(10)
+
+        kb_banner = QFrame()
+        kb_banner.setObjectName("infoBanner")
+        kb_banner_l = QVBoxLayout(kb_banner)
+        kb_banner_l.setContentsMargins(12, 8, 12, 8)
+        kb_intro = QLabel(
+            "Load documentation folders or files (.md, .txt, .pdf, .docx) for a specific Stream, Area, or Tech Stack. "
+            "Budie indexes them automatically and prioritizes matching passages across all call, manual, and exam answers."
+        )
+        kb_intro.setObjectName("infoBannerText")
+        kb_intro.setWordWrap(True)
+        kb_banner_l.addWidget(kb_intro)
+        kb_layout.addWidget(kb_banner)
+
+        kb_stream_card = QFrame()
+        kb_stream_card.setObjectName("settingsCard")
+        kb_s_l = QVBoxLayout(kb_stream_card)
+        kb_s_l.setContentsMargins(12, 10, 12, 10)
+        kb_s_l.setSpacing(8)
+
+        self.chk_kb_enabled = QCheckBox("Enable Document-First Knowledge Base Optimization")
+        self.chk_kb_enabled.setToolTip("Prioritize matching indexed documents before answering interview calls, manual questions, and quizzes")
+        kb_s_l.addWidget(self.chk_kb_enabled)
+
+        lbl_stream = QLabel("Stream / Area / Tech Stack (pick preset or type custom name)")
+        lbl_stream.setObjectName("sectionTitle")
+        kb_s_l.addWidget(lbl_stream)
+
+        stream_row = QHBoxLayout()
+        stream_row.setSpacing(8)
+        self.combo_kb_stream = QComboBox()
+        self.combo_kb_stream.setEditable(True)
+        self.combo_kb_stream.addItems(self._KB_STREAM_PRESETS)
+        self.btn_activate_kb_stream = QPushButton("Activate Stream")
+        self.btn_activate_kb_stream.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_activate_kb_stream.clicked.connect(self._activate_selected_kb_stream)
+        stream_row.addWidget(self.combo_kb_stream, 1)
+        stream_row.addWidget(self.btn_activate_kb_stream)
+        kb_s_l.addLayout(stream_row)
+
+        load_row = QHBoxLayout()
+        load_row.setSpacing(8)
+        self.btn_load_kb_folder = QPushButton("Load & Index Folder...")
+        self.btn_load_kb_folder.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_load_kb_folder.setToolTip("Recursively index all .md/.txt/.pdf/.docx files in a folder under this Stream and load immediately")
+        self.btn_load_kb_folder.clicked.connect(self._browse_kb_folder)
+
+        self.btn_load_kb_files = QPushButton("Load & Index Files...")
+        self.btn_load_kb_files.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_load_kb_files.setToolTip("Select one or more documents to index under this Stream")
+        self.btn_load_kb_files.clicked.connect(self._browse_kb_files)
+
+        load_row.addWidget(self.btn_load_kb_folder)
+        load_row.addWidget(self.btn_load_kb_files)
+        load_row.addStretch()
+        kb_s_l.addLayout(load_row)
+
+        self.lbl_kb_progress = QLabel("")
+        self.lbl_kb_progress.setObjectName("mutedHint")
+        self.lbl_kb_progress.setWordWrap(True)
+        kb_s_l.addWidget(self.lbl_kb_progress)
+        kb_layout.addWidget(kb_stream_card)
+
+        kb_list_card = QFrame()
+        kb_list_card.setObjectName("settingsCard")
+        kb_list_l = QVBoxLayout(kb_list_card)
+        kb_list_l.setContentsMargins(12, 10, 12, 10)
+        kb_list_l.setSpacing(6)
+
+        list_hdr = QHBoxLayout()
+        lbl_idx_streams = QLabel("Indexed Knowledge Base Streams")
+        lbl_idx_streams.setObjectName("sectionTitle")
+        self.btn_refresh_kb_stats = QPushButton("Refresh")
+        self.btn_refresh_kb_stats.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_kb_stats.clicked.connect(self._refresh_kb_streams_ui)
+        self.btn_delete_kb_stream = QPushButton("Remove Stream")
+        self.btn_delete_kb_stream.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_delete_kb_stream.clicked.connect(self._delete_selected_kb_stream)
+        list_hdr.addWidget(lbl_idx_streams)
+        list_hdr.addStretch()
+        list_hdr.addWidget(self.btn_refresh_kb_stats)
+        list_hdr.addWidget(self.btn_delete_kb_stream)
+        kb_list_l.addLayout(list_hdr)
+
+        self.list_kb_streams = QListWidget()
+        self.list_kb_streams.setMinimumHeight(110)
+        self.list_kb_streams.itemClicked.connect(self._on_kb_stream_item_clicked)
+        kb_list_l.addWidget(self.list_kb_streams, 1)
+        kb_layout.addWidget(kb_list_card, 1)
+
+        self.tabs.addTab(tab_kb, "Knowledge Base")
+
         layout.addWidget(self.tabs, 1)
 
         # Bottom Footer Bar
@@ -1212,7 +1391,7 @@ class CareerContextDialog(QWidget):
         self.btn_cancel = QPushButton("Cancel")
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self.close)
-        self.btn_save = QPushButton("Save & Activate Context")
+        self.btn_save = QPushButton("Save && Activate Context")
         self.btn_save.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_save.clicked.connect(self._save_and_close)
 
@@ -1274,6 +1453,13 @@ class CareerContextDialog(QWidget):
         self._probe_ollama_models()
         self._refresh_profiles()
 
+        # Knowledge Base settings
+        kb_cfg = getattr(self.config, "knowledge", None)
+        if hasattr(self, "chk_kb_enabled") and kb_cfg is not None:
+            self.chk_kb_enabled.setChecked(bool(kb_cfg.enabled))
+            active_stream = (getattr(kb_cfg, "active_stream", "") or "").strip()
+            self._refresh_kb_streams_ui(select_stream=active_stream)
+
     def _refresh_profiles(self, select_name: str = "") -> None:
         if not hasattr(self, "combo_profiles"):
             return
@@ -1331,6 +1517,216 @@ class CareerContextDialog(QWidget):
         )
         if path:
             self.kb_doc_added.emit(path)
+            if self.retriever is not None or self._ensure_retriever(create_if_missing=False) is not None:
+                QTimer.singleShot(250, self._refresh_kb_streams_ui)
+
+    @staticmethod
+    def _normalize_ui_stream(raw: str) -> str:
+        text = (raw or "").strip()
+        if text.lower() in ("", "all", "all streams", "all streams (unified)", "general / default", "default"):
+            return ""
+        return text
+
+    def _ensure_retriever(self, create_if_missing: bool = True):
+        if getattr(self, "retriever", None) is not None:
+            return self.retriever
+        try:
+            try:
+                from .document_retriever import DocumentRetriever
+            except ImportError:
+                from src.document_retriever import DocumentRetriever
+            kb_cfg = getattr(self.config, "knowledge", None)
+            root = Path(getattr(self.config, "root_dir", ".") or ".")
+            idx_rel = getattr(kb_cfg, "index_path", "data/servicenow_docs.sqlite3") if kb_cfg else "data/servicenow_docs.sqlite3"
+            docs_rel = getattr(kb_cfg, "docs_dir", "ServiceNowDocs/markdown") if kb_cfg else "ServiceNowDocs/markdown"
+            idx_path = Path(idx_rel) if Path(idx_rel).is_absolute() else root / idx_rel
+            docs_path = Path(docs_rel) if Path(docs_rel).is_absolute() else root / docs_rel
+            if not create_if_missing and not idx_path.is_file():
+                return None
+            self.retriever = DocumentRetriever(
+                index_path=idx_path,
+                top_k=getattr(kb_cfg, "top_k", 3) if kb_cfg else 3,
+                max_context_chars=getattr(kb_cfg, "max_context_chars", 3600) if kb_cfg else 3600,
+                docs_dir=docs_path if docs_path.is_dir() else None,
+                active_stream=getattr(kb_cfg, "active_stream", "") if kb_cfg else "",
+            )
+            return self.retriever
+        except Exception as exc:
+            logger.debug("Could not initialize DocumentRetriever in Settings: %s", exc)
+            return None
+
+    def _refresh_kb_streams_ui(self, select_stream: Optional[str] = None) -> None:
+        if not hasattr(self, "list_kb_streams") or not hasattr(self, "combo_kb_stream"):
+            return
+        retriever = self._ensure_retriever(create_if_missing=False)
+        streams = retriever.list_streams() if retriever is not None else []
+        active_now = (
+            select_stream
+            if select_stream is not None
+            else self._normalize_ui_stream(self.combo_kb_stream.currentText())
+        )
+        # Update stream combo options cleanly preserving presets + custom DB streams
+        current_items = [self.combo_kb_stream.itemText(i) for i in range(self.combo_kb_stream.count())]
+        for entry in streams:
+            raw_s = str(entry.get("raw_stream", "") or "").strip()
+            if raw_s and raw_s not in current_items:
+                self.combo_kb_stream.addItem(raw_s)
+                current_items.append(raw_s)
+        if select_stream is not None:
+            if active_now:
+                idx = self.combo_kb_stream.findText(active_now)
+                if idx >= 0:
+                    self.combo_kb_stream.setCurrentIndex(idx)
+                else:
+                    self.combo_kb_stream.setEditText(active_now)
+            else:
+                self.combo_kb_stream.setCurrentIndex(0)
+
+        self.list_kb_streams.clear()
+        if not streams:
+            item = QListWidgetItem("No streams indexed yet — pick a Stream above and load a folder or files.")
+            item.setData(Qt.ItemDataRole.UserRole, None)
+            self.list_kb_streams.addItem(item)
+            return
+        for entry in streams:
+            disp = str(entry["stream"])
+            raw_s = str(entry.get("raw_stream", "") or "")
+            is_act = (not active_now and raw_s == "") or (active_now and raw_s.lower() == active_now.lower())
+            tag = "  [ACTIVE]" if is_act else ""
+            item = QListWidgetItem(
+                f"{disp}  —  {entry['doc_count']} docs · {entry['passage_count']} sections{tag}"
+            )
+            item.setData(Qt.ItemDataRole.UserRole, raw_s)
+            self.list_kb_streams.addItem(item)
+
+    def _on_kb_stream_item_clicked(self, item: QListWidgetItem) -> None:
+        raw_s = item.data(Qt.ItemDataRole.UserRole)
+        if raw_s is None:
+            return
+        if raw_s:
+            idx = self.combo_kb_stream.findText(raw_s)
+            if idx >= 0:
+                self.combo_kb_stream.setCurrentIndex(idx)
+            else:
+                self.combo_kb_stream.setEditText(raw_s)
+        else:
+            self.combo_kb_stream.setCurrentIndex(0)
+
+    def _activate_selected_kb_stream(self) -> None:
+        stream_name = self._normalize_ui_stream(self.combo_kb_stream.currentText())
+        self.chk_kb_enabled.setChecked(True)
+        retriever = self._ensure_retriever(create_if_missing=False)
+        if retriever is not None:
+            retriever.set_active_stream(stream_name)
+            retriever.warmup()
+        self.kb_settings_saved.emit(True, stream_name)
+        self._refresh_kb_streams_ui(select_stream=stream_name)
+        label = stream_name or "All Streams (Unified)"
+        self.lbl_kb_progress.setText(f"Active Knowledge Base stream set to: {label}")
+        self.lbl_status.setText(f"KB stream active: {label}")
+        self.lbl_status.setStyleSheet(f"color: {self._theme_tokens()['accent_live']}; font-size: 11px; font-weight: 500;")
+
+    def _browse_kb_folder(self) -> None:
+        folder = QFileDialog.getExistingDirectory(
+            self,
+            "Select Folder to Index into Knowledge Base",
+            str(getattr(self.config, "root_dir", "") or ""),
+        )
+        if not folder:
+            return
+        stream_name = self._normalize_ui_stream(self.combo_kb_stream.currentText()) or Path(folder).name
+        if stream_name and self.combo_kb_stream.findText(stream_name) < 0:
+            self.combo_kb_stream.addItem(stream_name)
+        self.combo_kb_stream.setEditText(stream_name)
+        self._start_kb_indexing(stream_name=stream_name, folder_path=folder)
+
+    def _browse_kb_files(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Documents to Index into Knowledge Base",
+            str(getattr(self.config, "root_dir", "") or ""),
+            "Documents (*.md *.txt *.pdf *.docx);;All Files (*)",
+        )
+        if not files:
+            return
+        stream_name = self._normalize_ui_stream(self.combo_kb_stream.currentText())
+        self._start_kb_indexing(stream_name=stream_name, file_paths=files)
+
+    def _start_kb_indexing(
+        self,
+        stream_name: str,
+        folder_path: str = "",
+        file_paths: Optional[list[str]] = None,
+    ) -> None:
+        retriever = self._ensure_retriever(create_if_missing=True)
+        if retriever is None:
+            self.lbl_kb_progress.setText("Error: Could not initialize Knowledge Base storage.")
+            return
+        t = self._theme_tokens()
+        self.btn_load_kb_folder.setEnabled(False)
+        self.btn_load_kb_files.setEnabled(False)
+        self.lbl_kb_progress.setText(f"Indexing documents for '{stream_name or 'General'}'...")
+        self.lbl_status.setText("Indexing Knowledge Base...")
+        self.lbl_status.setStyleSheet(f"color: {t['primary']}; font-size: 11px; font-weight: 500;")
+
+        self._active_workers = [w for w in self._active_workers if w.isRunning()]
+        worker = KBIndexWorker(
+            retriever=retriever,
+            stream_name=stream_name,
+            folder_path=folder_path,
+            file_paths=file_paths,
+            parent=self,
+        )
+        worker.progress.connect(self._on_kb_index_progress)
+        worker.indexed.connect(self._on_kb_index_finished)
+        worker.failed.connect(self._on_kb_index_failed)
+        self._active_workers.append(worker)
+        worker.start()
+
+    def _on_kb_index_progress(self, done: int, total: int, filename: str) -> None:
+        self.lbl_kb_progress.setText(f"Indexing {done}/{total}: {filename}")
+
+    def _on_kb_index_finished(self, stream_name: str, docs_added: int, passages_added: int) -> None:
+        self.btn_load_kb_folder.setEnabled(True)
+        self.btn_load_kb_files.setEnabled(True)
+        label = stream_name or "All Streams (Unified)"
+        t = self._theme_tokens()
+        if docs_added > 0:
+            self.chk_kb_enabled.setChecked(True)
+            self.lbl_kb_progress.setText(
+                f"Ready: indexed {docs_added} doc(s) ({passages_added} searchable sections) into '{label}'."
+            )
+            self.lbl_status.setText(f"KB loaded: {label} ({docs_added} docs)")
+            self.lbl_status.setStyleSheet(f"color: {t['accent_live']}; font-size: 11px; font-weight: 500;")
+            self._refresh_kb_streams_ui(select_stream=stream_name)
+            self.kb_settings_saved.emit(True, stream_name)
+            self.kb_indexed.emit(stream_name, docs_added, passages_added)
+        else:
+            self.lbl_kb_progress.setText("No readable .md/.txt/.pdf/.docx content found in selection.")
+            self.lbl_status.setText("No readable KB documents found")
+            self.lbl_status.setStyleSheet(f"color: {t['accent_warn']}; font-size: 11px; font-weight: 500;")
+
+    def _on_kb_index_failed(self, err: str) -> None:
+        self.btn_load_kb_folder.setEnabled(True)
+        self.btn_load_kb_files.setEnabled(True)
+        self.lbl_kb_progress.setText(f"Indexing error: {err}")
+        self.lbl_status.setText(f"KB indexing error: {err[:45]}")
+        self.lbl_status.setStyleSheet(f"color: {self._theme_tokens()['accent_danger']}; font-size: 11px; font-weight: 500;")
+
+    def _delete_selected_kb_stream(self) -> None:
+        item = self.list_kb_streams.currentItem()
+        if item is None:
+            return
+        raw_s = item.data(Qt.ItemDataRole.UserRole)
+        if raw_s is None:
+            return
+        retriever = self._ensure_retriever(create_if_missing=False)
+        if retriever is None:
+            return
+        removed = retriever.delete_stream("General / Default" if raw_s == "" else raw_s)
+        self.lbl_kb_progress.setText(f"Removed {removed} doc(s) from '{raw_s or 'General / Default'}'.")
+        self._refresh_kb_streams_ui(select_stream="")
+        self.kb_settings_saved.emit(self.chk_kb_enabled.isChecked(), self._normalize_ui_stream(self.combo_kb_stream.currentText()))
 
     def _open_key_signup_url(self) -> None:
         idx = self.combo_provider.currentIndex()
@@ -1713,6 +2109,13 @@ class CareerContextDialog(QWidget):
         concise = self.chk_concise.isChecked()
         self.window_settings_saved.emit(target_window, solver_mode, auto_click, concise)
 
+        if hasattr(self, "chk_kb_enabled") and hasattr(self, "combo_kb_stream"):
+            kb_enabled = self.chk_kb_enabled.isChecked()
+            active_stream = self._normalize_ui_stream(self.combo_kb_stream.currentText())
+            if getattr(self, "retriever", None) is not None:
+                self.retriever.set_active_stream(active_stream)
+            self.kb_settings_saved.emit(kb_enabled, active_stream)
+
         self._finished_emitted = True
         self.finished.emit(1)
         self.close()
@@ -1925,7 +2328,7 @@ class ConversationHistoryDialog(QDialog):
         self.lbl_search_icon = QLabel("")
         self.lbl_search_icon.setFixedSize(16, 16)
         self.txt_search = QLineEdit()
-        self.txt_search.setPlaceholderText("Search saved questions, answers, or ServiceNowDocs...")
+        self.txt_search.setPlaceholderText("Search saved questions, answers, or indexed docs...")
         self.txt_search.setClearButtonEnabled(True)
         self.txt_search.textChanged.connect(self._on_search_changed)
         search_l.addWidget(self.lbl_search_icon)
@@ -2068,8 +2471,10 @@ class ConversationHistoryDialog(QDialog):
             ts = html.escape(getattr(turn, "created_at", ""))
             body_html = markdown_to_html(turn.answer, dark=is_dark)
             parts.append(
-                f"<div style='margin-bottom:12px;padding:10px 12px;background:{t['surface_card']};"
-                f"border:1px solid {t['outline_variant']};border-left:3px solid {t['accent']};border-radius:10px;'>"
+                f"<table width='100%' cellspacing='0' cellpadding='0' "
+                f"style='background:{t['surface_card']};border:1px solid {t['outline_variant']};"
+                f"border-left:3px solid {t['accent']};border-radius:10px;margin-bottom:10px;'>"
+                f"<tr><td style='padding:10px 12px;'>"
                 f"<div style='margin-bottom:5px;font-size:10px;'>"
                 f"<span style='background:{t['primary_container']};color:{t['primary'] if not is_dark else t['on_primary_container']};"
                 "font-family:\"JetBrains Mono\",Consolas,monospace;font-weight:600;padding:1px 6px;border-radius:4px;'>"
@@ -2080,8 +2485,9 @@ class ConversationHistoryDialog(QDialog):
                 f"</div>"
                 f"<div style='color:{t['on_surface']};font-weight:600;font-size:13px;line-height:1.45;margin-bottom:6px;'>"
                 f"Q: {html.escape(turn.question)}</div>"
-                f"<hr style='border:none;border-top:1px solid {t['outline_variant']};margin:6px 0;'>"
+                f"<div style='border-top:1px solid {t['outline_variant']};padding-top:6px;'>"
                 f"{body_html}</div>"
+                f"</td></tr></table>"
             )
         if not parts:
             parts.append(
@@ -3321,7 +3727,7 @@ class OverlayWindow(QMainWindow):
             )
 
         if getattr(self, "resume_label", None) is not None:
-            if width <= 540 or not getattr(self, "_last_resume_text", "") or getattr(self, "_last_resume_text", "").lower() == "no resume loaded":
+            if width <= 780 or not getattr(self, "_last_resume_text", "") or getattr(self, "_last_resume_text", "").lower() == "no resume loaded":
                 self.resume_label.hide()
             else:
                 self.resume_label.show()
@@ -3331,7 +3737,7 @@ class OverlayWindow(QMainWindow):
             self.status_pill.setVisible(width > 400)
 
         if getattr(self, "mode_label", None) is not None:
-            self.mode_label.setVisible(width > 590)
+            self.mode_label.setVisible(width > 820)
 
     # ----------------------------------------------------------- State API
     def set_resume_context(self, summary: str) -> None:
@@ -3349,7 +3755,7 @@ class OverlayWindow(QMainWindow):
         else:
             display = text if len(text) <= 18 else text[:15] + "..."
             self.resume_label.setText(display)
-            self.resume_label.setVisible(self.width() > 540)
+            self.resume_label.setVisible(self.width() > 780)
             self.resume_label.setStyleSheet(
                 f"color: {t['on_live_container']}; font-size: 10px; padding: 2px 7px; "
                 f"background: {t['live_container']}; border: 1px solid {t['outline_variant']}; border-radius: 6px; font-weight: 600;"

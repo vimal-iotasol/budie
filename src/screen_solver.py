@@ -766,10 +766,12 @@ class ScreenSolverWorker(QThread):
         target_title: str = "",
         pre_captured_img: Optional[Any] = None,
         fallback_providers: Optional[list[dict[str, str]]] = None,
+        document_retriever: Optional[Any] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self.fallback_providers = list(fallback_providers or [])
+        self.document_retriever = document_retriever
         self.pre_captured_img = pre_captured_img
         self.api_key = (api_key or "").strip()
         # If no custom system prompt is supplied, use the questionnaire-aware prompt.
@@ -1779,6 +1781,17 @@ class ScreenSolverWorker(QThread):
             f"--- QUESTION AND CHOICES ---\n{structured_prompt}\n--- END ---",
             self._user_prompt(is_multi_select=is_multi),
         ]
+        if getattr(self, "document_retriever", None) is not None and q_stem:
+            try:
+                kb_query = f"{q_stem} {' '.join(options[:4])}".strip()
+                excerpts = self.document_retriever.retrieve(kb_query)
+                if excerpts:
+                    prompt_parts.insert(
+                        1,
+                        f"--- VERIFIED KNOWLEDGE BASE CONTEXT (PRIORITIZE FOR ACCURACY) ---\n{excerpts}\n--- END KB ---",
+                    )
+            except Exception as exc:
+                logger.debug("ScreenSolver KB lookup skipped: %s", exc)
         if self.concise_answer:
             if is_multi:
                 prompt_parts.append(

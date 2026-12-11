@@ -209,8 +209,8 @@ Select `transcriber.mode` in `config.json`:
 
 1. Open **Settings** (`Ctrl+Shift+P`).
 2. **Resume & Target Job tabs**: Paste text or click **Load File (PDF/DOCX/TXT)** (or drag & drop a file directly into the editor). Use **Career Profiles** to save and swap presets.
-3. **Knowledge Base (`ServiceNowDocs/markdown` + custom files)**:
-   - Any Markdown docs under `ServiceNowDocs/markdown` auto-enable FTS5 retrieval (`data/servicenow_docs.sqlite3`), which is searched **first** on live call & manual queries.
+3. **Knowledge Base (`docs` folder + custom files)**:
+   - Any Markdown docs under your configured local `knowledge.docs_dir` folder (plus `.pdf`, `.docx`, `.txt`, or `.md` files uploaded via **Settings → Resume → Add KB Doc**) auto-enable FTS5 retrieval, which is searched **first** on live call & manual queries.
    - Click **Add KB Doc** inside **Settings → Resume** to index individual `.md`, `.txt`, `.pdf`, or `.docx` runbooks cleanly.
    - Rebuild the index manually anytime:
      ```bash

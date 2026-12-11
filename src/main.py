@@ -106,6 +106,7 @@ class Application:
                 top_k=knowledge_cfg.top_k,
                 max_context_chars=knowledge_cfg.max_context_chars,
                 docs_dir=docs_dir if docs_dir.is_dir() else None,
+                active_stream=getattr(knowledge_cfg, "active_stream", ""),
             )
             # Warm up SQLite mmap cache or start non-blocking background index build
             if index_path.is_file():
@@ -363,7 +364,7 @@ class Application:
             temperature=llm_cfg.temperature,
             max_tokens=llm_cfg.max_tokens,
             history=self.history,
-            document_retriever=self.document_retriever,
+            document_retriever=self.document_retriever if getattr(self.config.knowledge, "enabled", False) else None,
             fallback_providers=self.config.get_fallback_providers(),
         )
         self.llm_worker.doc_context_found.connect(self.overlay.set_doc_context)
@@ -694,6 +695,7 @@ class Application:
             last_question=self._last_question,
             last_answer=self._last_answer,
             fallback_providers=self.config.get_fallback_providers() if hasattr(self.config, "get_fallback_providers") else [],
+            document_retriever=self.document_retriever if getattr(self.config.knowledge, "enabled", False) else None,
         )
         self.screen_solver.status.connect(lambda s: self.overlay.set_status(s, "#3b82f6"))
         self.screen_solver.question_detected.connect(self._on_question_detected)
@@ -765,11 +767,18 @@ class Application:
         # Passing the overlay as parent would inherit its Tool / AlwaysOnTop flags
         # on Windows, which strips the minimize/maximize buttons and keeps it on top.
         theme = getattr(self.overlay, "current_theme", getattr(self.config.ui, "theme", "light"))
-        dialog = CareerContextDialog(self.config, parent=None, theme=theme)
+        dialog = CareerContextDialog(
+            self.config,
+            parent=None,
+            theme=theme,
+            retriever=self.document_retriever,
+        )
         dialog.context_saved.connect(self._on_context_updated)
         dialog.audio_settings_saved.connect(self._on_audio_settings_updated)
         dialog.window_settings_saved.connect(self._on_window_settings_updated)
         dialog.kb_doc_added.connect(self._on_kb_doc_added)
+        dialog.kb_settings_saved.connect(self._on_kb_settings_updated)
+        dialog.kb_indexed.connect(self._on_kb_stream_indexed)
         dialog.theme_changed.connect(self._on_theme_changed)
         # Keep a reference so the dialog is not garbage collected while open.
         self._context_dialog = dialog
@@ -788,30 +797,70 @@ class Application:
         """Clean up the dialog reference after it closes."""
         self._context_dialog = None
 
+    def _ensure_document_retriever(self):
+        if self.document_retriever is not None:
+            return self.document_retriever
+        from src.document_retriever import DocumentRetriever
+        idx_path = Path(self.config.knowledge.index_path).expanduser()
+        if not idx_path.is_absolute():
+            idx_path = self.config.root_dir / idx_path
+        docs_dir = Path(self.config.knowledge.docs_dir).expanduser()
+        if not docs_dir.is_absolute():
+            docs_dir = self.config.root_dir / docs_dir
+        self.document_retriever = DocumentRetriever(
+            index_path=idx_path,
+            top_k=self.config.knowledge.top_k,
+            max_context_chars=self.config.knowledge.max_context_chars,
+            docs_dir=docs_dir if docs_dir.is_dir() else None,
+            active_stream=getattr(self.config.knowledge, "active_stream", ""),
+        )
+        return self.document_retriever
+
     def _on_kb_doc_added(self, file_path: str) -> None:
         """Index a user-selected .md/.txt/.pdf/.docx file directly into the knowledge base."""
         if not file_path:
             return
-        if self.document_retriever is None:
-            try:
-                from src.document_retriever import DocumentRetriever
-                idx_path = self.config.root_dir / self.config.knowledge.index_path
-                docs_dir = self.config.root_dir / self.config.knowledge.docs_dir
-                self.document_retriever = DocumentRetriever(
-                    index_path=idx_path,
-                    top_k=self.config.knowledge.top_k,
-                    max_context_chars=self.config.knowledge.max_context_chars,
-                    docs_dir=docs_dir if docs_dir.is_dir() else None,
-                )
-            except Exception as exc:
-                self.overlay.set_status(f"KB init error: {exc}", "#ef4444")
-                return
-        added = self.document_retriever.add_document_file(file_path)
+        try:
+            retriever = self._ensure_document_retriever()
+        except Exception as exc:
+            self.overlay.set_status(f"KB init error: {exc}", "#ef4444")
+            return
+        active_stream = getattr(self.config.knowledge, "active_stream", "") or ""
+        added = retriever.add_document_file(file_path, stream=active_stream)
         fname = Path(file_path).name
         if added > 0:
+            self.config.update_knowledge_settings(enabled=True, active_stream=active_stream)
+            retriever.warmup()
             self.overlay.set_status(f"KB indexed {fname} ({added} sections)", "#22c55e")
         else:
             self.overlay.set_status(f"No readable text in {fname}", "#f59e0b")
+
+    def _on_kb_settings_updated(self, enabled: bool, active_stream: str) -> None:
+        """Apply Knowledge Base enablement and active stream/tech-stack focus immediately."""
+        self.config.update_knowledge_settings(enabled=enabled, active_stream=active_stream)
+        if enabled:
+            try:
+                retriever = self._ensure_document_retriever()
+                retriever.set_active_stream(active_stream)
+                retriever.warmup()
+                label = active_stream or "All Streams"
+                self.overlay.set_status(f"KB active: {label}", "#10B981")
+            except Exception as exc:
+                self.overlay.set_status(f"KB activation error: {exc}", "#ef4444")
+        else:
+            self.overlay.set_status("KB grounding paused", "#9ca3af")
+
+    def _on_kb_stream_indexed(self, stream_name: str, docs_added: int, passages_added: int) -> None:
+        """Activate and reload freshly indexed stream documents immediately across the application."""
+        try:
+            retriever = self._ensure_document_retriever()
+            retriever.set_active_stream(stream_name)
+            retriever.warmup()
+        except Exception as exc:
+            logger.debug("Post-index warmup skipped: %s", exc)
+        self.config.update_knowledge_settings(enabled=True, active_stream=stream_name)
+        label = stream_name or "All Streams"
+        self.overlay.set_status(f"KB loaded: {label} ({docs_added} docs · {passages_added} sections)", "#10B981")
 
     def _on_window_settings_updated(
         self, target_window: str, solver_mode: str,

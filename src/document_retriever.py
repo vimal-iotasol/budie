@@ -75,7 +75,36 @@ _TECHNICAL_SYNONYMS: dict[str, tuple[str, ...]] = {
     "gr": ("gliderecord",),
     "gs": ("glidesystem",),
     "sso": ("single", "sign"),
+    "k8s": ("kubernetes", "pod", "deployment"),
+    "db": ("database", "sql", "index"),
+    "api": ("rest", "endpoint", "http"),
+    "ci": ("pipeline", "integration"),
+    "cd": ("deployment", "delivery"),
+    "aws": ("ec2", "s3", "lambda", "iam"),
+    "llm": ("transformer", "embedding", "rag"),
+    "rag": ("retrieval", "augmented", "embedding"),
+    "sql": ("query", "index", "transaction"),
+    "cache": ("redis", "ttl", "eviction"),
+    "auth": ("oauth", "jwt", "token"),
+    "jwt": ("token", "signature", "claims"),
+    "orm": ("sqlalchemy", "hibernate", "model"),
 }
+
+
+def normalize_stream_name(stream: str) -> str:
+    """Normalize display stream/area/tech-stack label (empty string means All Streams)."""
+    cleaned = re.sub(r"\s+", " ", (stream or "").strip())
+    if cleaned.lower() in ("", "all", "all streams", "all streams (unified)", "default"):
+        return ""
+    return cleaned
+
+
+def _stream_slug(stream: str) -> str:
+    clean = normalize_stream_name(stream).lower()
+    if not clean:
+        return ""
+    slug = re.sub(r"[^a-z0-9]+", "-", clean).strip("-")
+    return slug or "custom"
 
 
 def _extract_document_text(path: Path) -> str:
@@ -134,6 +163,7 @@ class DocHit:
     content: str
     summary: str
     score: float = 0.0
+    stream: str = ""
 
 
 def extract_title_and_clean_body(raw_text: str, source: str = "") -> tuple[str, str]:
@@ -267,12 +297,17 @@ def _create_schema(connection: sqlite3.Connection) -> None:
 
     connection.execute(
         "CREATE TABLE IF NOT EXISTS documents ("
-        "source TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+        "source TEXT PRIMARY KEY, digest TEXT NOT NULL, stream TEXT NOT NULL DEFAULT '')"
     )
     connection.execute(
         "CREATE TABLE IF NOT EXISTS passages ("
-        "id INTEGER PRIMARY KEY, source TEXT NOT NULL, content TEXT NOT NULL)"
+        "id INTEGER PRIMARY KEY, source TEXT NOT NULL, content TEXT NOT NULL, stream TEXT NOT NULL DEFAULT '')"
     )
+    # Migrate existing tables safely if created without stream column
+    for tbl in ("documents", "passages"):
+        cols = {row[1].lower() for row in connection.execute(f"PRAGMA table_info({tbl})").fetchall()}
+        if "stream" not in cols:
+            connection.execute(f"ALTER TABLE {tbl} ADD COLUMN stream TEXT NOT NULL DEFAULT ''")
     connection.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS passages_fts USING "
         "fts5(source UNINDEXED, title, content, tokenize='porter unicode61')"
@@ -400,11 +435,13 @@ class DocumentRetriever:
         top_k: int = 3,
         max_context_chars: int = 3600,
         docs_dir: Optional[Path | str] = None,
+        active_stream: str = "",
     ) -> None:
         self.index_path = Path(index_path).expanduser().resolve()
         self.docs_dir = Path(docs_dir).expanduser().resolve() if docs_dir else None
         self.top_k = max(1, min(int(top_k), 10))
         self.max_context_chars = max(1000, min(int(max_context_chars), 24000))
+        self.active_stream = normalize_stream_name(active_stream)
 
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
@@ -414,6 +451,13 @@ class DocumentRetriever:
         self._index_thread: Optional[threading.Thread] = None
         self._indexing = False
         self._filename_cache: Optional[list[tuple[str, str]]] = None  # [(rel_source, lowercase_stem)]
+
+    def set_active_stream(self, stream: str) -> str:
+        """Set the active stream/tech-stack filter and clear query cache."""
+        with self._lock:
+            self.active_stream = normalize_stream_name(stream)
+            self._query_cache.clear()
+        return self.active_stream
 
     def close(self) -> None:
         """Close persistent SQLite connection cleanly."""
@@ -426,7 +470,7 @@ class DocumentRetriever:
                 self._conn = None
                 self._conn_mtime = None
 
-    def add_document_file(self, file_path: Path | str) -> int:
+    def add_document_file(self, file_path: Path | str, stream: str = "") -> int:
         """Index a single .md/.txt/.pdf/.docx file into the live knowledge SQLite index."""
         path = Path(file_path).expanduser().resolve()
         if not path.is_file() or not path.name.lower().endswith(_SUPPORTED_DOC_EXTS):
@@ -435,9 +479,13 @@ class DocumentRetriever:
         if not raw_text.strip():
             return 0
 
-        source = f"custom/{path.name}"
+        stream_name = normalize_stream_name(stream)
+        slug = _stream_slug(stream_name)
+        source = f"streams/{slug}/{path.name}" if slug else f"custom/{path.name}"
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         title, clean_body = extract_title_and_clean_body(raw_text, source=source)
+        if stream_name:
+            title = f"{title} | {stream_name}" if title else stream_name
         passages = chunk_markdown(clean_body)
         if not passages:
             return 0
@@ -451,16 +499,16 @@ class DocumentRetriever:
                 _delete_source(connection, source)
                 for passage in passages:
                     cursor = connection.execute(
-                        "INSERT INTO passages(source, content) VALUES (?, ?)",
-                        (source, passage),
+                        "INSERT INTO passages(source, content, stream) VALUES (?, ?, ?)",
+                        (source, passage, stream_name),
                     )
                     connection.execute(
                         "INSERT INTO passages_fts(rowid, source, title, content) VALUES (?, ?, ?, ?)",
                         (cursor.lastrowid, source, title, passage),
                     )
                 connection.execute(
-                    "INSERT OR REPLACE INTO documents(source, digest) VALUES (?, ?)",
-                    (source, digest),
+                    "INSERT OR REPLACE INTO documents(source, digest, stream) VALUES (?, ?, ?)",
+                    (source, digest, stream_name),
                 )
                 connection.commit()
             finally:
@@ -468,6 +516,137 @@ class DocumentRetriever:
             self._query_cache.clear()
             self._filename_cache = None
         return len(passages)
+
+    def index_directory_into_stream(
+        self,
+        folder_path: Path | str,
+        stream: str = "",
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ) -> tuple[int, int]:
+        """Recursively index all .md/.txt/.pdf/.docx files in folder_path tagged with `stream`."""
+        folder = Path(folder_path).expanduser().resolve()
+        if not folder.is_dir():
+            return 0, 0
+        stream_name = normalize_stream_name(stream) or folder.name.strip()
+        slug = _stream_slug(stream_name)
+
+        files: list[Path] = []
+        for root_dir, _, filenames in os.walk(folder):
+            for fname in filenames:
+                if fname.lower().endswith(_SUPPORTED_DOC_EXTS):
+                    files.append(Path(root_dir) / fname)
+        files.sort()
+        if not files:
+            return 0, 0
+
+        docs_added = 0
+        passages_added = 0
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.close()
+            connection = sqlite3.connect(self.index_path, timeout=30.0)
+            try:
+                connection.execute("PRAGMA journal_mode = WAL")
+                connection.execute("PRAGMA synchronous = NORMAL")
+                _create_schema(connection)
+                for idx, path in enumerate(files, start=1):
+                    if progress_callback:
+                        progress_callback(idx, len(files), path.name)
+                    try:
+                        raw_text = _extract_document_text(path)
+                        if not raw_text.strip():
+                            continue
+                        rel = path.relative_to(folder).as_posix()
+                        source = f"streams/{slug}/{rel}" if slug else f"custom/{rel}"
+                        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                        title, clean_body = extract_title_and_clean_body(raw_text, source=rel)
+                        if stream_name:
+                            title = f"{title} | {stream_name}" if title else stream_name
+                        passages = chunk_markdown(clean_body)
+                        if not passages:
+                            continue
+                        _delete_source(connection, source)
+                        for passage in passages:
+                            cursor = connection.execute(
+                                "INSERT INTO passages(source, content, stream) VALUES (?, ?, ?)",
+                                (source, passage, stream_name),
+                            )
+                            connection.execute(
+                                "INSERT INTO passages_fts(rowid, source, title, content) VALUES (?, ?, ?, ?)",
+                                (cursor.lastrowid, source, title, passage),
+                            )
+                        connection.execute(
+                            "INSERT OR REPLACE INTO documents(source, digest, stream) VALUES (?, ?, ?)",
+                            (source, digest, stream_name),
+                        )
+                        docs_added += 1
+                        passages_added += len(passages)
+                    except OSError as exc:
+                        logger.warning("Skipping KB file %s: %s", path, exc)
+                connection.commit()
+                try:
+                    connection.execute("INSERT INTO passages_fts(passages_fts) VALUES ('optimize')")
+                    connection.commit()
+                except sqlite3.Error:
+                    pass
+            finally:
+                connection.close()
+            self._query_cache.clear()
+            self._filename_cache = None
+        return docs_added, passages_added
+
+    def list_streams(self) -> list[dict[str, object]]:
+        """Return indexed Knowledge Base streams/tech-stacks with doc & passage counts."""
+        if not self.index_path.is_file():
+            return []
+        with self._lock:
+            self.close()
+            connection = sqlite3.connect(self.index_path, timeout=10.0)
+            try:
+                _create_schema(connection)
+                rows = connection.execute(
+                    "SELECT CASE WHEN stream = '' THEN 'General / Default' ELSE stream END AS sname, "
+                    "COUNT(DISTINCT d.source) AS doc_cnt, "
+                    "(SELECT COUNT(*) FROM passages p WHERE p.stream = d.stream) AS pass_cnt "
+                    "FROM documents d GROUP BY d.stream ORDER BY sname"
+                ).fetchall()
+                return [
+                    {"stream": r[0], "raw_stream": "" if r[0] == "General / Default" else r[0], "doc_count": int(r[1]), "passage_count": int(r[2])}
+                    for r in rows
+                ]
+            except sqlite3.Error as exc:
+                logger.warning("Failed to list KB streams: %s", exc)
+                return []
+            finally:
+                connection.close()
+
+    def delete_stream(self, stream: str) -> int:
+        """Delete all documents & passages belonging to the given stream."""
+        if not self.index_path.is_file():
+            return 0
+        target = normalize_stream_name(stream)
+        if stream == "General / Default":
+            target = ""
+        with self._lock:
+            self.close()
+            connection = sqlite3.connect(self.index_path, timeout=30.0)
+            try:
+                _create_schema(connection)
+                sources = [
+                    r[0] for r in connection.execute(
+                        "SELECT source FROM documents WHERE stream = ?", (target,)
+                    ).fetchall()
+                ]
+                for src in sources:
+                    _delete_source(connection, src)
+                connection.commit()
+                self._query_cache.clear()
+                self._filename_cache = None
+                if self.active_stream == target and target:
+                    self.active_stream = ""
+                return len(sources)
+            finally:
+                connection.close()
 
     def _get_connection(self) -> Optional[sqlite3.Connection]:
         """Return a persistent read-only SQLite connection tuned for <5ms lookups."""
@@ -628,7 +807,7 @@ class DocumentRetriever:
                 continue
         return results
 
-    def retrieve_hits(self, query: str) -> list[DocHit]:
+    def retrieve_hits(self, query: str, stream: Optional[str] = None) -> list[DocHit]:
         """Search local documentation FIRST and return ranked, clean DocHit entries."""
         keywords = self._extract_keywords(query)
         if not keywords:
@@ -639,7 +818,8 @@ class DocumentRetriever:
             if not non_generic:
                 return []
 
-        cache_key = " ".join(k.lower() for k in keywords)
+        target_stream = normalize_stream_name(self.active_stream if stream is None else stream)
+        cache_key = f"{target_stream.lower()}::" + " ".join(k.lower() for k in keywords)
         with self._lock:
             cached = self._query_cache.get(cache_key)
             if cached is not None:
@@ -680,6 +860,14 @@ class DocumentRetriever:
                 # Detect whether older 2-col table or newer 3-col table is mounted
                 cols_info = conn.execute("PRAGMA table_info(passages_fts)").fetchall()
                 has_title_col = any(col[1] == "title" for col in cols_info)
+                doc_cols = {c[1].lower() for c in conn.execute("PRAGMA table_info(documents)").fetchall()}
+                has_stream_col = "stream" in doc_cols
+                stream_lookup: dict[str, str] = {}
+                if has_stream_col:
+                    stream_lookup = {
+                        r[0]: (r[1] or "")
+                        for r in conn.execute("SELECT source, stream FROM documents").fetchall()
+                    }
 
                 for expr in match_queries:
                     if has_title_col:
@@ -687,7 +875,7 @@ class DocumentRetriever:
                             "SELECT source, title, content, bm25(passages_fts, 10.0, 1.0) AS rank "
                             "FROM passages_fts WHERE passages_fts MATCH ? "
                             "ORDER BY rank LIMIT ?",
-                            (expr, limit_rows),
+                            (expr, max(limit_rows, 25 if target_stream else limit_rows)),
                         ).fetchall()
                     else:
                         raw_rows = conn.execute(
@@ -702,7 +890,7 @@ class DocumentRetriever:
                         if row[0] not in seen_row_sources:
                             seen_row_sources.add(row[0])
                             rows.append(row)
-                    if len(rows) >= self.top_k * 2:
+                    if len(rows) >= self.top_k * (4 if target_stream else 2):
                         break
         except sqlite3.Error as exc:
             logger.warning("Could not search local documentation index %s: %s", self.index_path, exc)
@@ -711,12 +899,15 @@ class DocumentRetriever:
         if not rows:
             return []
 
-        # Re-rank hits using filename/title keyword overlap + BM25 score (including expanded synonyms)
+        # Re-rank hits using stream priority, filename/title overlap, and BM25 score
         kw_low = [k.lower() for k in expanded]
+        stream_slug = _stream_slug(target_stream)
         ranked_hits: list[tuple[float, DocHit]] = []
+        stream_matched_hits: list[tuple[float, DocHit]] = []
         for source, title, content, bm25_rank in rows:
             raw_title = title.split(" | ")[0].strip() if title else Path(source).stem
             disp_title = _unescape_md(raw_title)
+            doc_stream = stream_lookup.get(source, "")
             haystack_title = f"{source} {title}".lower()
             haystack_body = content[:1200].lower()
 
@@ -728,23 +919,31 @@ class DocumentRetriever:
             if len(kw_low) >= 2 and total_overlap < 2 and title_overlap == 0:
                 continue
 
-            # Lower combined_score is better (bm25_rank is negative in FTS5)
-            combined_score = float(bm25_rank) - (title_overlap * 4.5) - (body_overlap * 1.0)
-            ranked_hits.append(
-                (
-                    combined_score,
-                    DocHit(
-                        source=source,
-                        title=disp_title or source,
-                        content=content.strip(),
-                        summary=_extract_first_summary(content),
-                        score=combined_score,
-                    ),
+            in_target_stream = bool(
+                target_stream
+                and (
+                    doc_stream.lower() == target_stream.lower()
+                    or (stream_slug and source.lower().startswith(f"streams/{stream_slug}/"))
                 )
             )
+            stream_bonus = 8.0 if in_target_stream else 0.0
+            # Lower combined_score is better (bm25_rank is negative in FTS5)
+            combined_score = float(bm25_rank) - (title_overlap * 4.5) - (body_overlap * 1.0) - stream_bonus
+            hit = DocHit(
+                source=source,
+                title=disp_title or source,
+                content=content.strip(),
+                summary=_extract_first_summary(content),
+                score=combined_score,
+                stream=doc_stream,
+            )
+            ranked_hits.append((combined_score, hit))
+            if in_target_stream:
+                stream_matched_hits.append((combined_score, hit))
 
-        ranked_hits.sort(key=lambda item: item[0])
-        top_hits = [hit for _, hit in ranked_hits[: self.top_k]]
+        pool = stream_matched_hits if stream_matched_hits else ranked_hits
+        pool.sort(key=lambda item: item[0])
+        top_hits = [hit for _, hit in pool[: self.top_k]]
 
         with self._lock:
             self._query_cache[cache_key] = list(top_hits)
@@ -781,9 +980,9 @@ class DocumentRetriever:
                 break
         return "\n\n".join(excerpts)
 
-    def retrieve(self, query: str) -> str:
+    def retrieve(self, query: str, stream: Optional[str] = None) -> str:
         """Retrieve relevant local Markdown excerpts from the FTS5 index."""
-        hits = self.retrieve_hits(query)
+        hits = self.retrieve_hits(query, stream=stream)
         return self.format_excerpts(hits)
 
 

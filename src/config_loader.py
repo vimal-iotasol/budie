@@ -140,6 +140,7 @@ class KnowledgeConfig:
     index_path: str = "data/servicenow_docs.sqlite3"
     top_k: int = 3
     max_context_chars: int = 3600
+    active_stream: str = ""
 
 
 @dataclass
@@ -579,6 +580,48 @@ class AppConfig:
             except Exception as e:
                 logger.error(f"Failed to persist window config: {e}")
 
+    def update_knowledge_settings(
+        self,
+        enabled: Optional[bool] = None,
+        active_stream: Optional[str] = None,
+        docs_dir: Optional[str] = None,
+        save_to_disk: bool = True,
+    ) -> None:
+        """Update knowledge base enabled flag and active domain/tech-stack stream."""
+        if enabled is not None:
+            self.knowledge.enabled = bool(enabled)
+        if active_stream is not None:
+            self.knowledge.active_stream = active_stream.strip()
+        if docs_dir is not None and docs_dir.strip():
+            self.knowledge.docs_dir = docs_dir.strip()
+
+        if save_to_disk and self.root_dir:
+            try:
+                config_path = self.root_dir / "config.json"
+                cfg_data = {}
+                if config_path.exists():
+                    with open(config_path, "r", encoding="utf-8") as f:
+                        cfg_data = json.load(f)
+
+                kb_block = dict(cfg_data.get("knowledge", {}))
+                kb_block["enabled"] = self.knowledge.enabled
+                kb_block["docs_dir"] = self.knowledge.docs_dir
+                kb_block["index_path"] = self.knowledge.index_path
+                kb_block["top_k"] = self.knowledge.top_k
+                kb_block["max_context_chars"] = self.knowledge.max_context_chars
+                kb_block["active_stream"] = self.knowledge.active_stream
+                cfg_data["knowledge"] = kb_block
+
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg_data, f, indent=2)
+                logger.info(
+                    "Updated knowledge settings in config.json (enabled=%s, stream=%r)",
+                    self.knowledge.enabled,
+                    self.knowledge.active_stream,
+                )
+            except Exception as exc:
+                logger.error("Failed to persist knowledge settings: %s", exc)
+
 
 def _read_file_safe(path: Path, default: str = "") -> str:
     """Read a text, markdown, PDF, or DOCX file safely."""
@@ -906,6 +949,7 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
         index_path=index_path_str,
         top_k=max(1, min(int(knowledge_data.get("top_k", 3)), 10)),
         max_context_chars=max(1000, min(int(knowledge_data.get("max_context_chars", 3600)), 24000)),
+        active_stream=str(knowledge_data.get("active_stream", "")).strip(),
     )
 
     # Resolved active API key

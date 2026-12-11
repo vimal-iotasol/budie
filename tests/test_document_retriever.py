@@ -176,6 +176,105 @@ class TestDocumentRetriever(unittest.TestCase):
             config_path.write_text("{}", encoding="utf-8")
             self.assertFalse(load_config(root).knowledge.enabled)
 
+    def test_stream_directory_indexing_filtering_and_deletion(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            backend_dir = root / "backend_docs"
+            cloud_dir = root / "cloud_docs"
+            backend_dir.mkdir()
+            cloud_dir.mkdir()
+
+            (backend_dir / "caching.md").write_text(
+                "# Distributed Caching\n\nUse Redis singleflight coalescing and jittered TTL to prevent cache stampedes at scale.\n",
+                encoding="utf-8",
+            )
+            (cloud_dir / "k8s_scaling.md").write_text(
+                "# Kubernetes Pod Scaling\n\nConfigure Horizontal Pod Autoscaler for Kubernetes deployments to prevent stampedes at scale.\n",
+                encoding="utf-8",
+            )
+
+            index_path = root / "kb.sqlite3"
+            retriever = DocumentRetriever(index_path, top_k=2, max_context_chars=4000)
+            docs_b, pass_b = retriever.index_directory_into_stream(backend_dir, stream="Backend & System Design")
+            docs_c, pass_c = retriever.index_directory_into_stream(cloud_dir, stream="Cloud, DevOps & Kubernetes")
+            self.assertEqual(docs_b, 1)
+            self.assertGreaterEqual(pass_b, 1)
+            self.assertEqual(docs_c, 1)
+            self.assertGreaterEqual(pass_c, 1)
+
+            streams = retriever.list_streams()
+            names = {s["stream"] for s in streams}
+            self.assertIn("Backend & System Design", names)
+            self.assertIn("Cloud, DevOps & Kubernetes", names)
+
+            # Active stream prioritizes matching stream documents
+            retriever.set_active_stream("Backend & System Design")
+            hits_b = retriever.retrieve_hits("How do I prevent stampedes at scale?")
+            self.assertEqual(len(hits_b), 1)
+            self.assertEqual(hits_b[0].stream, "Backend & System Design")
+            self.assertIn("Redis singleflight", hits_b[0].content)
+
+            retriever.set_active_stream("Cloud, DevOps & Kubernetes")
+            hits_c = retriever.retrieve_hits("How does k8s pod deployment handle stampedes at scale?")
+            self.assertGreaterEqual(len(hits_c), 1)
+            self.assertEqual(hits_c[0].stream, "Cloud, DevOps & Kubernetes")
+
+            removed = retriever.delete_stream("Cloud, DevOps & Kubernetes")
+            self.assertEqual(removed, 1)
+            remaining = {s["stream"] for s in retriever.list_streams()}
+            self.assertEqual(remaining, {"Backend & System Design"})
+            retriever.close()
+
+    def test_settings_ui_kb_tab_indexes_and_activates_stream(self) -> None:
+        from PyQt6.QtWidgets import QApplication
+        from src.ui_overlay import CareerContextDialog
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            (root / "config.json").write_text("{}", encoding="utf-8")
+            stack_dir = root / "python_ml_docs"
+            stack_dir.mkdir()
+            (stack_dir / "rag_pipeline.md").write_text(
+                "# RAG Optimization\n\nCombine BM25 lexical search with cross-encoder reranking for Python LLM APIs.\n",
+                encoding="utf-8",
+            )
+
+            cfg = load_config(root)
+            cfg.update_knowledge_settings(enabled=False, active_stream="", save_to_disk=True)
+            retriever = DocumentRetriever(root / "kb_ui.sqlite3")
+            dlg = CareerContextDialog(cfg, parent=None, theme="light", retriever=retriever)
+            dlg.show()
+
+            indexed_events: list[tuple[str, int, int]] = []
+            saved_events: list[tuple[bool, str]] = []
+            dlg.kb_indexed.connect(lambda s, d, p: indexed_events.append((s, d, p)))
+            dlg.kb_settings_saved.connect(lambda en, st: saved_events.append((en, st)))
+
+            dlg.combo_kb_stream.setEditText("Python, Data & AI/ML")
+            dlg._start_kb_indexing(stream_name="Python, Data & AI/ML", folder_path=str(stack_dir))
+
+            # Wait up to 3s for background KBIndexWorker completion
+            import time
+            deadline = time.time() + 3.0
+            while time.time() < deadline and not indexed_events:
+                app.processEvents()
+                time.sleep(0.02)
+
+            self.assertEqual(indexed_events, [("Python, Data & AI/ML", 1, 1)])
+            self.assertTrue(dlg.chk_kb_enabled.isChecked())
+            self.assertIn(("True", "Python, Data & AI/ML"), [(str(e), s) for e, s in saved_events])
+            self.assertIn("BM25 lexical search", retriever.retrieve("How to optimize Python RAG APIs?"))
+
+            # Persist settings via config.update_knowledge_settings
+            cfg.update_knowledge_settings(enabled=True, active_stream="Python, Data & AI/ML")
+            reloaded = load_config(root)
+            self.assertTrue(reloaded.knowledge.enabled)
+            self.assertEqual(reloaded.knowledge.active_stream, "Python, Data & AI/ML")
+
+            dlg.close()
+            retriever.close()
+
 
 if __name__ == "__main__":
     unittest.main()
