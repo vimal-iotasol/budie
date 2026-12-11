@@ -580,6 +580,32 @@ class AppConfig:
             except Exception as e:
                 logger.error(f"Failed to persist window config: {e}")
 
+    def update_window_opacity(
+        self,
+        opacity: float,
+        save_to_disk: bool = True,
+    ) -> None:
+        """Update the overlay window transparency/opacity (0.30–1.00) and persist it."""
+        self.ui.opacity = max(0.30, min(1.0, float(opacity)))
+
+        if save_to_disk and self.root_dir:
+            try:
+                config_path = self.root_dir / "config.json"
+                cfg_data = {}
+                if config_path.exists():
+                    with open(config_path, "r", encoding="utf-8") as f:
+                        cfg_data = json.load(f)
+
+                ui_block = dict(cfg_data.get("ui", {}))
+                ui_block["opacity"] = self.ui.opacity
+                cfg_data["ui"] = ui_block
+
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(cfg_data, f, indent=2)
+                logger.info("Updated window opacity in config.json: %.2f", self.ui.opacity)
+            except Exception as e:
+                logger.error(f"Failed to persist window opacity: {e}")
+
     def update_knowledge_settings(
         self,
         enabled: Optional[bool] = None,

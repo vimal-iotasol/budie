@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Optional, List
 
 from PyQt6.QtCore import Qt, QPoint, QRect, QSize, QTimer, pyqtSignal, pyqtSlot, QThread, QObject, QUrl, QEvent
-from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPalette, QPixmap, QDesktopServices, QCursor
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QIcon, QPainter, QPalette, QPixmap, QDesktopServices, QCursor, QTextOption
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication,
@@ -638,6 +638,8 @@ class CareerContextDialog(QWidget):
     kb_doc_added = pyqtSignal(str)  # path to .md/.txt/.pdf/.docx file to index into knowledge base
     kb_settings_saved = pyqtSignal(bool, str)  # enabled, active_stream
     kb_indexed = pyqtSignal(str, int, int)     # stream_name, docs_added, passages_added
+    ui_opacity_changed = pyqtSignal(float)     # live transparency preview while dragging (not persisted)
+    ui_opacity_saved = pyqtSignal(float)       # committed transparency on save (persisted)
     finished = pyqtSignal(int)  # emitted when the window is closed (1 = accepted/saved, 0 = rejected)
 
     theme_changed = pyqtSignal(str)
@@ -685,13 +687,15 @@ class CareerContextDialog(QWidget):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         # Allow the window to be freely resized by the user, like any normal
         # application window (drag any edge or corner, or use maximize).
-        self.setMinimumSize(580, 480)
+        self.setMinimumSize(420, 380)
         self.resize(760, 580)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._active_workers: list = []
+        self._compact_tier: str = ""
         self._build_ui()
         self._load_current_values()
         self.apply_theme(self._theme)
+        self._update_responsive_layout(self.width())
 
     def _theme_tokens(self) -> dict[str, str]:
         return TACTICAL_THEMES["dark" if getattr(self, "_theme", "light") == "dark" else "light"]
@@ -799,6 +803,13 @@ class CareerContextDialog(QWidget):
                 "font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11px; font-weight: 600;"
             )
 
+        if getattr(self, "lbl_opacity_value", None) is not None:
+            self.lbl_opacity_value.setStyleSheet(
+                f"background: {t['primary_container']}; color: {t['on_primary_container']}; "
+                f"border: 1px solid {t['outline_variant']}; border-radius: 6px; padding: 3px 8px; "
+                "font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11px; font-weight: 600;"
+            )
+
         for b, icon_name in (
             (getattr(self, "btn_refresh_ollama", None), "refresh"),
             (getattr(self, "btn_save_profile", None), "save"),
@@ -870,8 +881,8 @@ class CareerContextDialog(QWidget):
         hdr_row.setSpacing(8)
         self.brand_dot = QLabel("●")
         self.lbl_header_title = QLabel("Budie · Settings")
-        lbl_sub = QLabel("AI Providers, Career Grounding & Capture")
-        lbl_sub.setObjectName("dlgSubtitle")
+        self._header_sub = QLabel("AI Providers, Career Grounding & Capture")
+        self._header_sub.setObjectName("dlgSubtitle")
         self.btn_theme = QPushButton("")
         self.btn_theme.setFixedSize(28, 26)
         self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -880,12 +891,13 @@ class CareerContextDialog(QWidget):
         self.btn_theme.clicked.connect(self.toggle_theme)
         hdr_row.addWidget(self.brand_dot)
         hdr_row.addWidget(self.lbl_header_title)
-        hdr_row.addWidget(lbl_sub)
+        hdr_row.addWidget(self._header_sub)
         hdr_row.addStretch()
         hdr_row.addWidget(self.btn_theme)
         layout.addLayout(hdr_row)
 
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
         self.tabs.currentChanged.connect(lambda _idx: self.apply_theme(self._theme))
 
         # --- TAB 1: AI Provider & Models ---
@@ -939,6 +951,7 @@ class CareerContextDialog(QWidget):
         self.combo_ollama_model.setEditable(True)
         self.btn_refresh_ollama = QPushButton("Refresh Models")
         self.btn_refresh_ollama.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_ollama.setToolTip("Probe local Ollama models")
         self.btn_refresh_ollama.clicked.connect(self._probe_ollama_models)
         ollama_model_row.addWidget(self.combo_ollama_model, 1)
         ollama_model_row.addWidget(self.btn_refresh_ollama)
@@ -1001,7 +1014,7 @@ class CareerContextDialog(QWidget):
 
         ai_layout.addWidget(self.box_cloud)
         ai_layout.addStretch()
-        self.tabs.addTab(tab_ai, "AI Provider")
+        self.tabs.addTab(self._wrap_tab_scroll(tab_ai), "AI Provider")
 
         # --- TAB 2: Resume Context & Career Profiles ---
         tab_resume = QWidget()
@@ -1021,7 +1034,7 @@ class CareerContextDialog(QWidget):
         profile_bar = QHBoxLayout()
         profile_bar.setSpacing(6)
         self.combo_profiles = QComboBox()
-        self.combo_profiles.setMinimumWidth(145)
+        self.combo_profiles.setMinimumWidth(90)
         self.combo_profiles.setToolTip("Load a saved Resume + Target Job preset")
         self.combo_profiles.currentIndexChanged.connect(self._on_profile_selected)
         self.txt_profile_name = QLineEdit()
@@ -1052,14 +1065,14 @@ class CareerContextDialog(QWidget):
         res_card_l.setContentsMargins(10, 8, 10, 10)
         res_card_l.setSpacing(8)
         res_header = QHBoxLayout()
-        lbl_res_desc = QLabel("Candidate Career History (grounds STAR & behavioral answers)")
-        lbl_res_desc.setObjectName("sectionTitle")
+        self._lbl_res_desc = QLabel("Candidate Career History (grounds STAR & behavioral answers)")
+        self._lbl_res_desc.setObjectName("sectionTitle")
+        self._lbl_res_desc.setMinimumWidth(0)
         self.btn_load_resume = QPushButton("Load File (PDF/DOCX/TXT)")
         self.btn_load_resume.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_load_resume.setToolTip("Click to browse or drag & drop a PDF, DOCX, TXT, or MD resume directly into the box below")
         self.btn_load_resume.clicked.connect(self._browse_resume_file)
-        res_header.addWidget(lbl_res_desc)
-        res_header.addStretch()
+        res_header.addWidget(self._lbl_res_desc, 1)
         res_header.addWidget(self.btn_load_resume)
         res_card_l.addLayout(res_header)
 
@@ -1086,14 +1099,14 @@ class CareerContextDialog(QWidget):
         job_card_l.setContentsMargins(10, 8, 10, 10)
         job_card_l.setSpacing(8)
         job_header = QHBoxLayout()
-        lbl_job_desc = QLabel("Target Job Description / Role Expectations")
-        lbl_job_desc.setObjectName("sectionTitle")
+        self._lbl_job_desc = QLabel("Target Job Description / Role Expectations")
+        self._lbl_job_desc.setObjectName("sectionTitle")
+        self._lbl_job_desc.setMinimumWidth(0)
         self.btn_load_job = QPushButton("Load File (PDF/DOCX/TXT)")
         self.btn_load_job.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_load_job.setToolTip("Click to browse or drag & drop a job description file")
         self.btn_load_job.clicked.connect(self._browse_job_file)
-        job_header.addWidget(lbl_job_desc)
-        job_header.addStretch()
+        job_header.addWidget(self._lbl_job_desc, 1)
         job_header.addWidget(self.btn_load_job)
         job_card_l.addLayout(job_header)
 
@@ -1197,7 +1210,7 @@ class CareerContextDialog(QWidget):
         aud_layout.addWidget(vad_card)
 
         aud_layout.addStretch()
-        self.tabs.addTab(tab_audio, "Audio")
+        self.tabs.addTab(self._wrap_tab_scroll(tab_audio), "Audio")
 
         # --- TAB 5: Target Window (for screen solving) ---
         tab_win = QWidget()
@@ -1281,8 +1294,39 @@ class CareerContextDialog(QWidget):
         solver_l.addWidget(self.chk_auto_click)
         win_layout.addWidget(solver_card)
 
+        opacity_card = QFrame()
+        opacity_card.setObjectName("settingsCard")
+        opacity_l = QVBoxLayout(opacity_card)
+        opacity_l.setContentsMargins(12, 10, 12, 10)
+        opacity_l.setSpacing(8)
+
+        lbl_opacity = QLabel("Window Transparency (Opacity)")
+        lbl_opacity.setObjectName("sectionTitle")
+        opacity_l.addWidget(lbl_opacity)
+        opacity_row = QHBoxLayout()
+        opacity_row.setSpacing(10)
+        self.slider_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.slider_opacity.setRange(30, 100)  # 0.30 .. 1.00
+        self.slider_opacity.setValue(int(round(float(getattr(self.config.ui, "opacity", 0.94)) * 100)))
+        self.lbl_opacity_value = QLabel(f"{self.slider_opacity.value()}%")
+        self.lbl_opacity_value.setMinimumWidth(58)
+        self.lbl_opacity_value.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.slider_opacity.valueChanged.connect(self._on_opacity_slider_changed)
+        opacity_row.addWidget(self.slider_opacity, 1)
+        opacity_row.addWidget(self.lbl_opacity_value)
+        opacity_l.addLayout(opacity_row)
+
+        opacity_hint = QLabel(
+            "Lower = more see-through overlay, higher = more solid. Applies to the main window live; "
+            "press Save to keep it after restarting."
+        )
+        opacity_hint.setObjectName("mutedHint")
+        opacity_hint.setWordWrap(True)
+        opacity_l.addWidget(opacity_hint)
+        win_layout.addWidget(opacity_card)
+
         win_layout.addStretch()
-        self.tabs.addTab(tab_win, "Window")
+        self.tabs.addTab(self._wrap_tab_scroll(tab_win), "Window")
 
         # --- TAB 6: Knowledge Base (Stream / Area / Tech Stack Indexing) ---
         tab_kb = QWidget()
@@ -1359,27 +1403,45 @@ class CareerContextDialog(QWidget):
         kb_list_l.setSpacing(6)
 
         list_hdr = QHBoxLayout()
-        lbl_idx_streams = QLabel("Indexed Knowledge Base Streams")
-        lbl_idx_streams.setObjectName("sectionTitle")
+        self._lbl_idx_streams = QLabel("Indexed Knowledge Base Streams")
+        self._lbl_idx_streams.setObjectName("sectionTitle")
+        self._lbl_idx_streams.setMinimumWidth(0)
         self.btn_refresh_kb_stats = QPushButton("Refresh")
         self.btn_refresh_kb_stats.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh_kb_stats.setToolTip("Refresh indexed stream counts")
         self.btn_refresh_kb_stats.clicked.connect(self._refresh_kb_streams_ui)
         self.btn_delete_kb_stream = QPushButton("Remove Stream")
         self.btn_delete_kb_stream.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_delete_kb_stream.setToolTip("Remove selected stream from index")
         self.btn_delete_kb_stream.clicked.connect(self._delete_selected_kb_stream)
-        list_hdr.addWidget(lbl_idx_streams)
-        list_hdr.addStretch()
+        list_hdr.addWidget(self._lbl_idx_streams, 1)
         list_hdr.addWidget(self.btn_refresh_kb_stats)
         list_hdr.addWidget(self.btn_delete_kb_stream)
         kb_list_l.addLayout(list_hdr)
 
         self.list_kb_streams = QListWidget()
-        self.list_kb_streams.setMinimumHeight(110)
+        self.list_kb_streams.setMinimumHeight(85)
         self.list_kb_streams.itemClicked.connect(self._on_kb_stream_item_clicked)
         kb_list_l.addWidget(self.list_kb_streams, 1)
         kb_layout.addWidget(kb_list_card, 1)
 
-        self.tabs.addTab(tab_kb, "Knowledge Base")
+        self.tabs.addTab(self._wrap_tab_scroll(tab_kb), "Knowledge Base")
+
+        # Allow all QComboBox widgets to shrink below their longest item string
+        for cb in (
+            self.combo_provider,
+            self.combo_ollama_model,
+            self.combo_cloud_presets,
+            self.combo_profiles,
+            self.combo_audio_device,
+            self.combo_window,
+            self.combo_solver_mode,
+            self.combo_kb_stream,
+        ):
+            cb.setMinimumContentsLength(8)
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            if cb is not self.combo_profiles:
+                cb.setMinimumWidth(0)
 
         layout.addWidget(self.tabs, 1)
 
@@ -1507,6 +1569,11 @@ class CareerContextDialog(QWidget):
             self.config.delete_career_profile(name)
             self.txt_profile_name.clear()
             self._refresh_profiles()
+
+    def _on_opacity_slider_changed(self, value: int) -> None:
+        """Preview the overlay transparency live while the slider is dragged."""
+        self.lbl_opacity_value.setText(f"{value}%")
+        self.ui_opacity_changed.emit(value / 100.0)
 
     def _browse_kb_doc_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2109,6 +2176,10 @@ class CareerContextDialog(QWidget):
         concise = self.chk_concise.isChecked()
         self.window_settings_saved.emit(target_window, solver_mode, auto_click, concise)
 
+        # Persist the chosen window transparency/opacity.
+        if hasattr(self, "slider_opacity"):
+            self.ui_opacity_saved.emit(self.slider_opacity.value() / 100.0)
+
         if hasattr(self, "chk_kb_enabled") and hasattr(self, "combo_kb_stream"):
             kb_enabled = self.chk_kb_enabled.isChecked()
             active_stream = self._normalize_ui_stream(self.combo_kb_stream.currentText())
@@ -2119,6 +2190,116 @@ class CareerContextDialog(QWidget):
         self._finished_emitted = True
         self.finished.emit(1)
         self.close()
+
+    @staticmethod
+    def _wrap_tab_scroll(inner: QWidget) -> QScrollArea:
+        """Wrap tab content in a borderless vertical QScrollArea so short dialog heights never crop controls."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(inner)
+        return scroll
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_responsive_layout(event.size().width())
+
+    def _update_responsive_layout(self, width: Optional[int] = None) -> None:
+        """Adapt tab labels, button labels (icon+text vs compact/icon-only), and subtitles on resize."""
+        w = int(width if width is not None else self.width())
+        tier = "wide" if w >= 660 else ("medium" if w >= 520 else "compact")
+        self._compact_tier = tier
+
+        if getattr(self, "_header_sub", None) is not None:
+            self._header_sub.setVisible(w >= 600)
+
+        if getattr(self, "tabs", None) is not None:
+            if w >= 660:
+                labels = ["AI Provider", "Resume", "Target Job", "Audio", "Window", "Knowledge Base"]
+            elif w >= 500:
+                labels = ["AI", "Resume", "Job", "Audio", "Window", "KB"]
+            else:
+                labels = ["", "", "", "", "", ""]
+                tips = ["AI Provider", "Resume", "Target Job", "Audio & Mic", "Target Window", "Knowledge Base"]
+                for i, tip in enumerate(tips):
+                    if i < self.tabs.count():
+                        self.tabs.setTabToolTip(i, tip)
+            for i, text in enumerate(labels):
+                if i < self.tabs.count():
+                    self.tabs.setTabText(i, text)
+
+        if tier == "wide":
+            mapping = {
+                "btn_refresh_ollama": "Refresh Models",
+                "btn_save_profile": "Save",
+                "btn_add_kb_doc": "Add KB Doc",
+                "btn_load_resume": "Load File (PDF/DOCX/TXT)",
+                "btn_load_job": "Load File (PDF/DOCX/TXT)",
+                "btn_refresh_audio": "Refresh Devices",
+                "btn_refresh_windows": "Refresh Windows",
+                "btn_activate_kb_stream": "Activate Stream",
+                "btn_load_kb_folder": "Load & Index Folder...",
+                "btn_load_kb_files": "Load & Index Files...",
+                "btn_refresh_kb_stats": "Refresh",
+                "btn_delete_kb_stream": "Remove Stream",
+                "btn_save": "Save && Activate Context",
+            }
+            if getattr(self, "_lbl_res_desc", None) is not None:
+                self._lbl_res_desc.setText("Candidate Career History (grounds STAR & behavioral answers)")
+            if getattr(self, "_lbl_job_desc", None) is not None:
+                self._lbl_job_desc.setText("Target Job Description / Role Expectations")
+            if getattr(self, "_lbl_idx_streams", None) is not None:
+                self._lbl_idx_streams.setText("Indexed Knowledge Base Streams")
+        elif tier == "medium":
+            mapping = {
+                "btn_refresh_ollama": "Refresh",
+                "btn_save_profile": "Save",
+                "btn_add_kb_doc": "Add KB",
+                "btn_load_resume": "Load File",
+                "btn_load_job": "Load File",
+                "btn_refresh_audio": "Refresh",
+                "btn_refresh_windows": "Refresh",
+                "btn_activate_kb_stream": "Activate",
+                "btn_load_kb_folder": "Folder...",
+                "btn_load_kb_files": "Files...",
+                "btn_refresh_kb_stats": "Refresh",
+                "btn_delete_kb_stream": "Remove",
+                "btn_save": "Save Context",
+            }
+            if getattr(self, "_lbl_res_desc", None) is not None:
+                self._lbl_res_desc.setText("Candidate Resume (STAR grounding)")
+            if getattr(self, "_lbl_job_desc", None) is not None:
+                self._lbl_job_desc.setText("Target Job Description")
+            if getattr(self, "_lbl_idx_streams", None) is not None:
+                self._lbl_idx_streams.setText("Indexed Streams")
+        else:
+            mapping = {
+                "btn_refresh_ollama": "",
+                "btn_save_profile": "",
+                "btn_add_kb_doc": "",
+                "btn_load_resume": "",
+                "btn_load_job": "",
+                "btn_refresh_audio": "",
+                "btn_refresh_windows": "",
+                "btn_activate_kb_stream": "",
+                "btn_load_kb_folder": "Folder",
+                "btn_load_kb_files": "Files",
+                "btn_refresh_kb_stats": "",
+                "btn_delete_kb_stream": "",
+                "btn_save": "Save",
+            }
+            if getattr(self, "_lbl_res_desc", None) is not None:
+                self._lbl_res_desc.setText("Candidate Resume")
+            if getattr(self, "_lbl_job_desc", None) is not None:
+                self._lbl_job_desc.setText("Target Job")
+            if getattr(self, "_lbl_idx_streams", None) is not None:
+                self._lbl_idx_streams.setText("Streams")
+
+        for attr, txt in mapping.items():
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setText(txt)
 
     def showEvent(self, event) -> None:
         """Apply screen-share stealth and toolwindow styles to settings dialog."""
@@ -2177,13 +2358,14 @@ class ConversationHistoryDialog(QDialog):
             | Qt.WindowType.WindowMaximizeButtonHint
             | Qt.WindowType.WindowCloseButtonHint
         )
-        self.setMinimumSize(640, 440)
+        self.setMinimumSize(440, 360)
         self.resize(860, 560)
         self._current_turns: list = []
         self._last_heading: str = ""
         self._build_ui()
         self.apply_theme(self._theme)
         self._refresh_sessions()
+        self._update_responsive_layout(self.width())
 
     def _theme_tokens(self) -> dict[str, str]:
         return TACTICAL_THEMES["dark" if getattr(self, "_theme", "light") == "dark" else "light"]
@@ -2311,6 +2493,7 @@ class ConversationHistoryDialog(QDialog):
         self.btn_theme.clicked.connect(self.toggle_theme)
         self.btn_refresh = QPushButton("Refresh")
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_refresh.setToolTip("Refresh saved sessions list")
         self.btn_refresh.clicked.connect(self._refresh_sessions)
         hdr_row.addWidget(self.brand_dot)
         hdr_row.addWidget(self.lbl_header_title)
@@ -2336,8 +2519,11 @@ class ConversationHistoryDialog(QDialog):
         layout.addWidget(self.search_shell)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        self.splitter = splitter
 
         left_pane = QWidget()
+        self._left_pane = left_pane
         left_l = QVBoxLayout(left_pane)
         left_l.setContentsMargins(0, 2, 0, 0)
         left_l.setSpacing(5)
@@ -2345,12 +2531,14 @@ class ConversationHistoryDialog(QDialog):
         lbl_left.setObjectName("paneCaption")
         left_l.addWidget(lbl_left)
         self.session_list = QListWidget()
-        self.session_list.setMinimumWidth(240)
+        self.session_list.setMinimumWidth(140)
+        self.session_list.setMinimumHeight(90)
         self.session_list.currentRowChanged.connect(self._on_session_selected)
         left_l.addWidget(self.session_list, 1)
         splitter.addWidget(left_pane)
 
         right_pane = QWidget()
+        self._right_pane = right_pane
         right_l = QVBoxLayout(right_pane)
         right_l.setContentsMargins(0, 2, 0, 0)
         right_l.setSpacing(5)
@@ -2359,6 +2547,7 @@ class ConversationHistoryDialog(QDialog):
         right_l.addWidget(lbl_right)
         self.detail_view = QTextBrowser()
         self.detail_view.setOpenExternalLinks(False)
+        self.detail_view.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         right_l.addWidget(self.detail_view, 1)
         splitter.addWidget(right_pane)
 
@@ -2370,10 +2559,12 @@ class ConversationHistoryDialog(QDialog):
         btn_row.setSpacing(8)
         self.btn_load_overlay = QPushButton("Load into Overlay")
         self.btn_load_overlay.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_load_overlay.setToolTip("Load selected session into the main HUD overlay")
         self.btn_load_overlay.clicked.connect(self._load_selected_into_overlay)
 
         self.btn_copy = QPushButton("Copy Markdown")
         self.btn_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_copy.setToolTip("Copy selected session Q&As as Markdown")
         self.btn_copy.clicked.connect(self._copy_markdown)
 
         self.btn_export_study = QPushButton("Export Study Sheet")
@@ -2383,6 +2574,7 @@ class ConversationHistoryDialog(QDialog):
 
         self.btn_delete = QPushButton("Delete Session")
         self.btn_delete.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_delete.setToolTip("Permanently delete the selected session")
         self.btn_delete.clicked.connect(self._delete_selected)
 
         self.lbl_hist_status = QLabel("")
@@ -2561,6 +2753,56 @@ class ConversationHistoryDialog(QDialog):
             self.lbl_hist_status.setText("Session deleted")
         self._refresh_sessions()
 
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_responsive_layout(event.size().width())
+
+    def _update_responsive_layout(self, width: Optional[int] = None) -> None:
+        """Stack panes vertically on narrow widths and switch action buttons between icon+text and icon-only."""
+        w = int(width if width is not None else self.width())
+        if getattr(self, "splitter", None) is not None:
+            want_vert = w < 600
+            cur_ori = self.splitter.orientation()
+            if want_vert and cur_ori != Qt.Orientation.Vertical:
+                self.splitter.setOrientation(Qt.Orientation.Vertical)
+                if getattr(self, "_left_pane", None) is not None:
+                    self._left_pane.setMaximumHeight(175)
+                self.splitter.setSizes([150, max(200, self.height() - 250)])
+            elif not want_vert and cur_ori != Qt.Orientation.Horizontal:
+                self.splitter.setOrientation(Qt.Orientation.Horizontal)
+                if getattr(self, "_left_pane", None) is not None:
+                    self._left_pane.setMaximumHeight(16777215)
+                self.splitter.setSizes([min(270, int(w * 0.34)), max(300, int(w * 0.62))])
+
+        if w >= 760:
+            labels = {
+                "btn_load_overlay": "Load into Overlay",
+                "btn_copy": "Copy Markdown",
+                "btn_export_study": "Export Study Sheet",
+                "btn_delete": "Delete Session",
+                "btn_refresh": "Refresh",
+            }
+        elif w >= 560:
+            labels = {
+                "btn_load_overlay": "Load",
+                "btn_copy": "Copy MD",
+                "btn_export_study": "Study Sheet",
+                "btn_delete": "Delete",
+                "btn_refresh": "Refresh",
+            }
+        else:
+            labels = {
+                "btn_load_overlay": "",
+                "btn_copy": "",
+                "btn_export_study": "",
+                "btn_delete": "",
+                "btn_refresh": "",
+            }
+        for attr, txt in labels.items():
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.setText(txt)
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._refresh_sessions()
@@ -2650,17 +2892,21 @@ class TurnCardWidget(QFrame):
         clean_q = OverlayWindow._clean_q_display(self.question_text)
         self.lbl_question = QLabel(clean_q)
         self.lbl_question.setWordWrap(True)
+        self.lbl_question.setMinimumWidth(0)
+        self.lbl_question.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.lbl_question.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.lbl_question.setVisible(bool(clean_q))
         layout.addWidget(self.lbl_question)
 
         # Answer Document (height-synced, zero inner scrollbar)
         self.txt_answer = QTextBrowser()
+        self.txt_answer.setMinimumWidth(0)
         self.txt_answer.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.txt_answer.setOpenExternalLinks(False)
         self.txt_answer.setOpenLinks(False)
         self.txt_answer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.txt_answer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.txt_answer.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.txt_answer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
         self.txt_answer.document().setDocumentMargin(0)
         self.txt_answer.document().documentLayout().documentSizeChanged.connect(lambda _sz: self._sync_height())
@@ -2712,10 +2958,30 @@ class TurnCardWidget(QFrame):
             self.txt_answer.setFixedHeight(target_h)
             self.updateGeometry()
 
+    def _sync_card_header(self, card_w: Optional[int] = None) -> None:
+        """Adapt card header actions cleanly between icon-only (narrow) and icon+text (wide)."""
+        w = int(card_w if card_w is not None else self.width())
+        if w <= 0:
+            return
+        if getattr(self, "lbl_time", None) is not None:
+            self.lbl_time.setVisible(bool(self.timestamp) and w >= 310)
+        if getattr(self, "btn_card_followup", None) is not None:
+            self.btn_card_followup.setText("" if w < 360 else "Follow-up")
+        if getattr(self, "btn_card_copy", None) is not None:
+            if w >= 560:
+                self.btn_card_copy.setMinimumSize(22, 22)
+                self.btn_card_copy.setMaximumSize(16777215, 22)
+                self.btn_card_copy.setText("Copy")
+            else:
+                self.btn_card_copy.setText("")
+                self.btn_card_copy.setFixedSize(22, 22)
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        inner_w = max(self.txt_answer.viewport().width(), event.size().width() - 26)
-        self._sync_height(wrap_width=max(140, inner_w))
+        w = event.size().width()
+        self._sync_card_header(w)
+        inner_w = max(140, w - 28)
+        self._sync_height(wrap_width=inner_w)
 
     def set_answer_content(
         self,
@@ -2792,6 +3058,8 @@ class TurnCardWidget(QFrame):
             f"color: {t['on_surface_variant']}; font-family: 'JetBrains Mono', Consolas, monospace; "
             "font-size: 10px; border: none; background: transparent;"
         )
+        self.btn_card_followup.setIcon(_make_svg_icon("link", t["on_surface_variant"], 12))
+        self.btn_card_followup.setIconSize(QSize(12, 12))
         self.btn_card_followup.setStyleSheet(
             f"QPushButton {{ background: transparent; color: {t['on_surface_variant']}; border: none; "
             "border-radius: 5px; padding: 2px 6px; font-size: 11px; font-weight: 500; } "
@@ -2800,9 +3068,11 @@ class TurnCardWidget(QFrame):
         self.btn_card_copy.setIcon(_make_svg_icon("copy", t["on_surface_variant"], 13))
         self.btn_card_copy.setIconSize(QSize(13, 13))
         self.btn_card_copy.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; border-radius: 5px; }} "
-            f"QPushButton:hover {{ background: {t['surface_low']}; }}"
+            f"QPushButton {{ background: transparent; color: {t['on_surface_variant']}; border: none; "
+            "border-radius: 5px; padding: 2px 6px; font-size: 11px; font-weight: 500; } "
+            f"QPushButton:hover {{ background: {t['surface_low']}; color: {t['on_surface']}; }}"
         )
+        self._sync_card_header()
         self.lbl_question.setStyleSheet(
             f"color: {t['on_surface_variant'] if not dark else t['on_surface']}; "
             f"font-size: {max(12, self._font_size - 1)}px; font-weight: 500; "
@@ -2873,6 +3143,24 @@ class CardFeedAdapter:
 class OverlayWindow(QMainWindow):
     """The main frameless, stealth overlay window."""
 
+    # ---- Responsive breakpoints (logical px) -----------------------------
+    # The top command bar packs the brand wordmark, status pill, a segmented
+    # Call/Screen capsule and a nine-button icon dock.  Every textual label is
+    # revealed only once the window is genuinely wide enough to render it, so
+    # the HUD transitions cleanly between "icon only" and "icon + label" while
+    # resizing instead of squeezing or clipping (cropping) neighbouring
+    # controls.  Thresholds are derived from the bar's real size-hint metrics.
+    _BP_MIN_W = 360       # enforced minimum: the icon-only command bar always fits
+    _BP_ULTRA = 440       # ultra-narrow: 24px dock icons, tighter margins
+    _BP_TITLE = 480       # brand wordmark "Budie"
+    _BP_CAPSULE = 580     # "Call" / "Screen" text inside the centre capsule
+    _BP_STATUS = 720      # status pill ("Listening" / "Paused")
+    _BP_DOCK_LABELS = 970 # "Clear" / "History" / "Settings" dock labels
+    _BP_UTIL = 500        # "Follow-up" / "Copy Last" utility-strip labels
+    _BP_CLICKTHRU = 1100  # "Click-Thru" dock label
+    _BP_RESUME = 1300     # active-resume chip
+    _BP_MODE = 1480       # provider / model chip
+
     request_context_dialog = pyqtSignal()
     request_history_dialog = pyqtSignal()
     request_analyze_media = pyqtSignal()
@@ -2910,13 +3198,14 @@ class OverlayWindow(QMainWindow):
         self._is_moving = False
         self._is_maximized_custom = False
         self._normal_geometry: Optional[QRect] = None
-        self.setMinimumSize(380, 200)
+        self.setMinimumSize(self._BP_MIN_W, 220)
 
         # Toggle states for periodic features
         self._analyze_call_active = False
         self._analyze_test_active = False
         self._compact_mode = False
         self._last_resume_text = ""
+        self._raw_caption_text = "Audio listening paused · Enable Call or ask below"
         self._conversation_turns: list[dict] = []
         self._turn_cards: list[TurnCardWidget] = []
         self._active_card: Optional[TurnCardWidget] = None
@@ -2940,6 +3229,7 @@ class OverlayWindow(QMainWindow):
         central.installEventFilter(self)
 
         root = QVBoxLayout(central)
+        self._root_layout = root
         root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(8)
 
@@ -2947,6 +3237,7 @@ class OverlayWindow(QMainWindow):
         self.title_bar_widget = QWidget()
         self.title_bar_widget.setObjectName("titleBarWidget")
         title_bar = QHBoxLayout(self.title_bar_widget)
+        self._title_bar_layout = title_bar
         title_bar.setContentsMargins(0, 0, 0, 0)
         title_bar.setSpacing(6)
 
@@ -3000,7 +3291,8 @@ class OverlayWindow(QMainWindow):
 
         self.btn_click_through = QPushButton("")
         self.btn_click_through.setCheckable(True)
-        self.btn_click_through.setFixedSize(26, 24)
+        self.btn_click_through.setMinimumSize(26, 24)
+        self.btn_click_through.setMaximumHeight(24)
         self.btn_click_through.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_click_through.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_click_through.clicked.connect(self.toggle_click_through)
@@ -3015,21 +3307,24 @@ class OverlayWindow(QMainWindow):
 
         self.btn_clear = QPushButton("")
         self.btn_clear.setObjectName("btnClear")
-        self.btn_clear.setFixedSize(26, 24)
+        self.btn_clear.setMinimumSize(26, 24)
+        self.btn_clear.setMaximumHeight(24)
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_clear.setToolTip("Clear current conversation list (keeps DB archive) (Ctrl+Shift+C)")
         self.btn_clear.clicked.connect(self.clear)
 
         self.btn_history = QPushButton("")
-        self.btn_history.setFixedSize(26, 24)
+        self.btn_history.setMinimumSize(26, 24)
+        self.btn_history.setMaximumHeight(24)
         self.btn_history.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_history.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_history.setToolTip("Open saved conversation history & study sheet export")
         self.btn_history.clicked.connect(self.request_history_dialog.emit)
 
         self.btn_settings = QPushButton("")
-        self.btn_settings.setFixedSize(26, 24)
+        self.btn_settings.setMinimumSize(26, 24)
+        self.btn_settings.setMaximumHeight(24)
         self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_settings.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_settings.setToolTip("Resume & AI Settings, Career Profiles & Knowledge Base (Ctrl+Shift+P)")
@@ -3082,6 +3377,7 @@ class OverlayWindow(QMainWindow):
         # --- Slim Audio Telemetry Strip ---
         self.telemetry_bar = QFrame()
         tel_l = QHBoxLayout(self.telemetry_bar)
+        self._tel_layout = tel_l
         tel_l.setContentsMargins(8, 4, 6, 4)
         tel_l.setSpacing(6)
 
@@ -3090,7 +3386,8 @@ class OverlayWindow(QMainWindow):
         self.telemetry_pill = QLabel("Paused")
         self.caption_label = QLabel("Audio listening paused · Enable Call or ask below")
         self.caption_label.setWordWrap(False)
-        self.caption_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.caption_label.setMinimumWidth(0)
+        self.caption_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
 
         self.btn_flush_audio = QPushButton("Flush")
         self.btn_flush_audio.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3121,6 +3418,7 @@ class OverlayWindow(QMainWindow):
 
         # --- Quick Utility Strip ( [Short | Deep]  Follow-up   [A- | A+]  [Copy Last] ) ---
         util_bar = QHBoxLayout()
+        self._util_bar = util_bar
         util_bar.setContentsMargins(0, 0, 0, 0)
         util_bar.setSpacing(6)
 
@@ -3190,6 +3488,7 @@ class OverlayWindow(QMainWindow):
         in_l.setContentsMargins(10, 4, 4, 4)
         in_l.setSpacing(6)
         self.txt_manual_question = QLineEdit()
+        self.txt_manual_question.setMinimumWidth(0)
         self.txt_manual_question.setPlaceholderText("Ask anything or paste follow-up constraint... (Ctrl+Shift+K)")
         self.txt_manual_question.setClearButtonEnabled(True)
         self.txt_manual_question.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
@@ -3214,6 +3513,7 @@ class OverlayWindow(QMainWindow):
             "Ctrl+Shift+M Call  ·  Ctrl+Shift+S Screen  ·  Ctrl+Shift+X Click-Thru  ·  Ctrl+Shift+K Focus"
         )
         self.hint_label.setWordWrap(True)
+        self.hint_label.setMinimumWidth(0)
         self.btn_help_hints = QPushButton("?")
         self.btn_help_hints.setFixedSize(18, 18)
         self.btn_help_hints.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -3358,6 +3658,8 @@ class OverlayWindow(QMainWindow):
             f"QPushButton:checked {{ background: {t['primary_container']}; color: {t['on_primary_container']}; border-color: {t['accent']}; font-weight: 600; }}"
         )
         if getattr(self, "btn_followup", None) is not None:
+            self.btn_followup.setIcon(_make_svg_icon("link", t["on_primary_container"] if self.btn_followup.isChecked() else t["on_surface_variant"], 12))
+            self.btn_followup.setIconSize(QSize(12, 12))
             self.btn_followup.setStyleSheet(pill_css)
         if getattr(self, "btn_copy_latest", None) is not None:
             self.btn_copy_latest.setIcon(_make_svg_icon("copy", t["on_surface_variant"], 12))
@@ -3389,9 +3691,11 @@ class OverlayWindow(QMainWindow):
                 "padding: 3px 4px; font-size: 13px; }}"
             )
         if getattr(self, "btn_ask_manual", None) is not None:
+            self.btn_ask_manual.setIcon(_make_svg_icon("send", t["on_primary"], 12))
+            self.btn_ask_manual.setIconSize(QSize(12, 12))
             self.btn_ask_manual.setStyleSheet(
                 f"QPushButton {{ background: {t['primary']}; color: {t['on_primary']}; border: none; "
-                "border-radius: 7px; padding: 5px 14px; font-size: 12px; font-weight: 600; } "
+                "border-radius: 7px; padding: 5px 12px; font-size: 12px; font-weight: 600; } "
                 f"QPushButton:hover {{ background: {t['accent']}; }}"
             )
 
@@ -3615,22 +3919,42 @@ class OverlayWindow(QMainWindow):
         self._sync_feed_geometry()
 
     def _update_responsive_layout(self, width: Optional[int] = None) -> None:
-        """Dynamically adapt action buttons between icon-based and text-based for responsive design."""
+        """Dynamically adapt controls across width breakpoints between icon-only and icon+label modes."""
         if width is None:
             width = self.width()
 
         compact = width <= 460
+        ultra_narrow = width < self._BP_ULTRA
         self._compact_mode = compact
+
+        # Adaptive outer spacing so tiny HUD widths retain crisp margins without cropping controls
+        if getattr(self, "_root_layout", None) is not None:
+            self._root_layout.setContentsMargins(10 if ultra_narrow else 14, 8 if ultra_narrow else 10, 10 if ultra_narrow else 14, 8 if ultra_narrow else 10)
+            self._root_layout.setSpacing(6 if ultra_narrow else 8)
+        if getattr(self, "_title_bar_layout", None) is not None:
+            # Tighter gaps below the wide tier so the command bar can host the
+            # Capsule labels from the default window width upward.
+            self._title_bar_layout.setSpacing(4 if width < 700 else 6)
+        if getattr(self, "_util_bar", None) is not None:
+            self._util_bar.setSpacing(4 if compact else 6)
 
         t = self._theme_tokens()
         is_dark = self._theme == "dark"
         pad = "3px 8px" if compact else "3px 11px"
         fsize = "11px"
 
+        if getattr(self, "title_label", None) is not None:
+            self.title_label.setVisible(width >= self._BP_TITLE)
+
+        # Progressive disclosure flags for the command bar.  Each label only
+        # appears once the bar is wide enough to host it without clipping.
+        show_capsule_labels = width >= self._BP_CAPSULE
+        show_util_labels = width >= self._BP_UTIL
+
         # 1. Center Segmented Capsule: Call | Screen (Lucide SVG icons + crisp labels)
         if getattr(self, "btn_analyze", None) is not None:
             if self._analyze_call_active:
-                self.btn_analyze.setText("" if compact else "Call")
+                self.btn_analyze.setText("" if not show_capsule_labels else "Call")
                 self.btn_analyze.setIcon(_make_svg_icon("headphones", t["on_live_container"], 13))
                 self.btn_analyze.setIconSize(QSize(13, 13))
                 self.btn_analyze.setStyleSheet(
@@ -3638,7 +3962,7 @@ class OverlayWindow(QMainWindow):
                     f"border: 1px solid {t['accent_live']}; border-radius: 10px; padding: {pad}; font-size: {fsize}; font-weight: 600; }}"
                 )
             else:
-                self.btn_analyze.setText("" if compact else "Call")
+                self.btn_analyze.setText("" if not show_capsule_labels else "Call")
                 self.btn_analyze.setIcon(_make_svg_icon("headphones", t["on_surface_variant"], 13))
                 self.btn_analyze.setIconSize(QSize(13, 13))
                 self.btn_analyze.setStyleSheet(
@@ -3649,7 +3973,7 @@ class OverlayWindow(QMainWindow):
 
         if getattr(self, "btn_solve", None) is not None:
             if self._analyze_test_active:
-                self.btn_solve.setText("" if compact else "Screen")
+                self.btn_solve.setText("" if not show_capsule_labels else "Screen")
                 self.btn_solve.setIcon(_make_svg_icon("monitor", t["on_primary_container"], 13))
                 self.btn_solve.setIconSize(QSize(13, 13))
                 self.btn_solve.setStyleSheet(
@@ -3657,7 +3981,7 @@ class OverlayWindow(QMainWindow):
                     f"border: 1px solid {t['accent']}; border-radius: 10px; padding: {pad}; font-size: {fsize}; font-weight: 600; }}"
                 )
             else:
-                self.btn_solve.setText("" if compact else "Screen")
+                self.btn_solve.setText("" if not show_capsule_labels else "Screen")
                 self.btn_solve.setIcon(_make_svg_icon("monitor", t["on_surface_variant"], 13))
                 self.btn_solve.setIconSize(QSize(13, 13))
                 self.btn_solve.setStyleSheet(
@@ -3666,52 +3990,99 @@ class OverlayWindow(QMainWindow):
                     f"QPushButton:hover {{ background: {t['surface_card']}; color: {t['on_surface']}; }}"
                 )
 
-        # 2. Right Lucide SVG Icon Dock (zero emojis)
+        # 2. Right Lucide SVG Dock — labels revealed progressively so the dock
+        #    never overflows the command bar while the window is resized.
+        show_clear_label = width >= self._BP_DOCK_LABELS
+        show_history_label = width >= self._BP_DOCK_LABELS
+        show_settings_label = width >= self._BP_DOCK_LABELS
+        show_ct_label = width >= self._BP_CLICKTHRU
+        icon_btn_w = 24 if ultra_narrow else 26
+
         icon_btn_idle = (
-            f"QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px; }} "
-            f"QPushButton:hover {{ background: {t['surface_low']}; border-color: {t['outline_variant']}; }}"
+            f"QPushButton {{ background: transparent; color: {t['on_surface_variant']}; border: 1px solid transparent; "
+            f"border-radius: 6px; padding: 0px; font-size: 11px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {t['surface_low']}; border-color: {t['outline_variant']}; color: {t['on_surface']}; }}"
         )
+        dock_label_idle = (
+            f"QPushButton {{ background: transparent; color: {t['on_surface_variant']}; border: 1px solid transparent; "
+            f"border-radius: 6px; padding: 2px 7px; font-size: 11px; font-weight: 500; }} "
+            f"QPushButton:hover {{ background: {t['surface_low']}; border-color: {t['outline_variant']}; color: {t['on_surface']}; }}"
+        )
+
         if getattr(self, "btn_theme", None) is not None:
+            self.btn_theme.setFixedSize(icon_btn_w, 24)
             self.btn_theme.setIcon(_make_svg_icon("sun" if is_dark else "moon", t["on_surface_variant"], 14))
             self.btn_theme.setIconSize(QSize(14, 14))
             self.btn_theme.setStyleSheet(icon_btn_idle)
 
         if getattr(self, "btn_click_through", None) is not None:
-            self.btn_click_through.setText("")
+            if show_ct_label:
+                self.btn_click_through.setMinimumSize(26, 24)
+                self.btn_click_through.setMaximumSize(16777215, 24)
+                self.btn_click_through.setText("Click-Thru")
+            else:
+                self.btn_click_through.setText("")
+                self.btn_click_through.setFixedSize(icon_btn_w, 24)
             if self._click_through:
+                ct_pad = "2px 7px" if show_ct_label else "0px"
                 self.btn_click_through.setIcon(_make_svg_icon("pointer", t["on_warn_container"], 14))
                 self.btn_click_through.setIconSize(QSize(14, 14))
                 self.btn_click_through.setStyleSheet(
-                    f"QPushButton {{ background: {t['warn_container']}; border: 1px solid {t['accent_warn']}; border-radius: 6px; }}"
+                    f"QPushButton {{ background: {t['warn_container']}; color: {t['on_warn_container']}; "
+                    f"border: 1px solid {t['accent_warn']}; border-radius: 6px; padding: {ct_pad}; font-size: 11px; font-weight: 600; }}"
                 )
             else:
                 self.btn_click_through.setIcon(_make_svg_icon("pointer", t["on_surface_variant"], 14))
                 self.btn_click_through.setIconSize(QSize(14, 14))
-                self.btn_click_through.setStyleSheet(icon_btn_idle)
+                self.btn_click_through.setStyleSheet(dock_label_idle if show_ct_label else icon_btn_idle)
 
         if getattr(self, "btn_clear", None) is not None:
-            self.btn_clear.setText("")
+            if show_clear_label:
+                self.btn_clear.setMinimumSize(26, 24)
+                self.btn_clear.setMaximumSize(16777215, 24)
+                self.btn_clear.setText("Clear")
+                clr_pad = "2px 7px"
+            else:
+                self.btn_clear.setText("")
+                self.btn_clear.setFixedSize(icon_btn_w, 24)
+                clr_pad = "0px"
             self.btn_clear.setIcon(_make_svg_icon("trash", t["on_surface_variant"], 14))
             self.btn_clear.setIconSize(QSize(14, 14))
             self.btn_clear.setStyleSheet(
-                f"QPushButton {{ background: transparent; border: 1px solid transparent; border-radius: 6px; }} "
-                f"QPushButton:hover {{ background: {t['danger_container']}; border-color: {t['accent_danger']}; }}"
+                f"QPushButton {{ background: transparent; color: {t['on_surface_variant']}; border: 1px solid transparent; "
+                f"border-radius: 6px; padding: {clr_pad}; font-size: 11px; font-weight: 500; }} "
+                f"QPushButton:hover {{ background: {t['danger_container']}; border-color: {t['accent_danger']}; color: {t['on_danger_container']}; }}"
             )
 
         if getattr(self, "btn_history", None) is not None:
-            self.btn_history.setText("")
+            if show_history_label:
+                self.btn_history.setMinimumSize(26, 24)
+                self.btn_history.setMaximumSize(16777215, 24)
+                self.btn_history.setText("History")
+                self.btn_history.setStyleSheet(dock_label_idle)
+            else:
+                self.btn_history.setText("")
+                self.btn_history.setFixedSize(icon_btn_w, 24)
+                self.btn_history.setStyleSheet(icon_btn_idle)
             self.btn_history.setIcon(_make_svg_icon("history", t["on_surface_variant"], 14))
             self.btn_history.setIconSize(QSize(14, 14))
-            self.btn_history.setStyleSheet(icon_btn_idle)
 
         if getattr(self, "btn_settings", None) is not None:
-            self.btn_settings.setText("")
+            if show_settings_label:
+                self.btn_settings.setMinimumSize(26, 24)
+                self.btn_settings.setMaximumSize(16777215, 24)
+                self.btn_settings.setText("Settings")
+                self.btn_settings.setStyleSheet(dock_label_idle)
+            else:
+                self.btn_settings.setText("")
+                self.btn_settings.setFixedSize(icon_btn_w, 24)
+                self.btn_settings.setStyleSheet(icon_btn_idle)
             self.btn_settings.setIcon(_make_svg_icon("settings", t["on_surface_variant"], 14))
             self.btn_settings.setIconSize(QSize(14, 14))
-            self.btn_settings.setStyleSheet(icon_btn_idle)
 
-        # 3. Stealth shield SVG badge
+        # 3. Stealth shield SVG badge & Telemetry / Utility Strip / Input / Hint adaptation
         if getattr(self, "stealth_badge", None) is not None:
+            self.stealth_badge.setFixedSize(icon_btn_w, 24)
             is_s = getattr(self, "_stealth_active", True)
             s_fg = t["accent_live"] if is_s else t["accent_warn"]
             s_bg = t["live_container"] if is_s else t["warn_container"]
@@ -3726,18 +4097,73 @@ class OverlayWindow(QMainWindow):
                 f"background: {s_bg}; border: 1px solid {s_bd}; border-radius: 6px; padding: 2px;"
             )
 
+        if getattr(self, "telemetry_pill", None) is not None:
+            self.telemetry_pill.setVisible(width >= 370)
+        if getattr(self, "btn_flush_audio", None) is not None:
+            self.btn_flush_audio.setText("" if compact else "Flush")
+        if getattr(self, "btn_concise_mode", None) is not None:
+            self.btn_concise_mode.setText("S" if width < 430 else "Short")
+        if getattr(self, "btn_deep_mode", None) is not None:
+            self.btn_deep_mode.setText("D" if width < 430 else "Deep")
+        if getattr(self, "btn_followup", None) is not None:
+            self.btn_followup.setText("" if not show_util_labels else "Follow-up")
+        if getattr(self, "btn_copy_latest", None) is not None:
+            if not show_util_labels:
+                self.btn_copy_latest.setText("")
+            elif width <= 540:
+                self.btn_copy_latest.setText("Copy")
+            else:
+                self.btn_copy_latest.setText("Copy Last")
+        if getattr(self, "txt_manual_question", None) is not None:
+            self.txt_manual_question.setPlaceholderText(
+                "Ask or follow up... (Ctrl+Shift+K)" if compact else "Ask anything or paste follow-up constraint... (Ctrl+Shift+K)"
+            )
+        if getattr(self, "btn_ask_manual", None) is not None:
+            self.btn_ask_manual.setText("" if width <= 430 else "Ask")
+
+        self._refresh_caption_elide(width)
+        self._refresh_hint_label_text(width)
+
         if getattr(self, "resume_label", None) is not None:
-            if width <= 780 or not getattr(self, "_last_resume_text", "") or getattr(self, "_last_resume_text", "").lower() == "no resume loaded":
+            if width < self._BP_RESUME or not getattr(self, "_last_resume_text", "") or getattr(self, "_last_resume_text", "").lower() == "no resume loaded":
                 self.resume_label.hide()
             else:
                 self.resume_label.show()
                 self._refresh_resume_label_text()
 
         if getattr(self, "status_pill", None) is not None:
-            self.status_pill.setVisible(width > 400)
+            self.status_pill.setVisible(width >= self._BP_STATUS)
 
         if getattr(self, "mode_label", None) is not None:
-            self.mode_label.setVisible(width > 820)
+            self.mode_label.setVisible(width >= self._BP_MODE)
+
+    def _refresh_caption_elide(self, width: Optional[int] = None) -> None:
+        """Elide live caption cleanly to fit telemetry_bar without forcing window width expansion."""
+        if getattr(self, "caption_label", None) is None:
+            return
+        raw = getattr(self, "_raw_caption_text", "") or ""
+        w = int(width if width is not None else self.width())
+        pill_w = self.telemetry_pill.sizeHint().width() if (getattr(self, "telemetry_pill", None) and self.telemetry_pill.isVisible()) else 0
+        flush_w = self.btn_flush_audio.sizeHint().width() if getattr(self, "btn_flush_audio", None) else 40
+        avail = max(60, w - pill_w - flush_w - 84)
+        elided = QFontMetrics(self.caption_label.font()).elidedText(raw, Qt.TextElideMode.ElideRight, avail)
+        self.caption_label.setText(elided)
+
+    def _refresh_hint_label_text(self, width: Optional[int] = None) -> None:
+        if getattr(self, "hint_label", None) is None:
+            return
+        w = int(width if width is not None else self.width())
+        if getattr(self, "_hints_expanded", False):
+            self.hint_label.setText(
+                "Ctrl+Shift+M Call · Ctrl+Shift+S Screen · Ctrl+Shift+X Click-Thru · Ctrl+Shift+K Focus · "
+                "Ctrl+Shift+Space Flush · Ctrl+Shift+P Settings · Ctrl+Shift+C Clear · Ctrl+Shift+H Hide"
+            )
+        elif w <= 460:
+            self.hint_label.setText("Ctrl+Shift+M Call · S Screen · X Click-Thru · K Ask")
+        else:
+            self.hint_label.setText(
+                "Ctrl+Shift+M Call  ·  Ctrl+Shift+S Screen  ·  Ctrl+Shift+X Click-Thru  ·  Ctrl+Shift+K Focus"
+            )
 
     # ----------------------------------------------------------- State API
     def set_resume_context(self, summary: str) -> None:
@@ -3755,7 +4181,7 @@ class OverlayWindow(QMainWindow):
         else:
             display = text if len(text) <= 18 else text[:15] + "..."
             self.resume_label.setText(display)
-            self.resume_label.setVisible(self.width() > 780)
+            self.resume_label.setVisible(self.width() >= self._BP_RESUME)
             self.resume_label.setStyleSheet(
                 f"color: {t['on_live_container']}; font-size: 10px; padding: 2px 7px; "
                 f"background: {t['live_container']}; border: 1px solid {t['outline_variant']}; border-radius: 6px; font-weight: 600;"
@@ -3807,13 +4233,15 @@ class OverlayWindow(QMainWindow):
 
     def set_partial_transcript(self, text: str) -> None:
         if text:
-            self.caption_label.setText(text.strip())
-            self.caption_label.setToolTip(text.strip())
+            self._raw_caption_text = text.strip()
+            self.caption_label.setToolTip(self._raw_caption_text)
         else:
             if getattr(self, "_analyze_call_active", False):
-                self.caption_label.setText("Listening for interviewer speech...")
+                self._raw_caption_text = "Listening for interviewer speech..."
             else:
-                self.caption_label.setText("Audio listening paused · Enable Call or ask below")
+                self._raw_caption_text = "Audio listening paused · Enable Call or ask below"
+            self.caption_label.setToolTip(self._raw_caption_text)
+        self._refresh_caption_elide()
 
     @staticmethod
     def _clean_q_display(question: str) -> str:
@@ -4009,10 +4437,10 @@ class OverlayWindow(QMainWindow):
         vp_w = self.feed_scroll.viewport().width()
         if vp_w < 120:
             vp_w = max(280, self.width() - 28)
-        wrap_w = max(180, vp_w - 34)
+        wrap_w = max(140, vp_w - 34)
         for card in self._turn_cards:
-            card_vp_w = card.txt_answer.viewport().width() if card.width() >= vp_w - 20 and card.txt_answer.viewport().width() >= 140 else wrap_w
-            card._sync_height(wrap_width=card_vp_w)
+            card._sync_card_header(max(240, vp_w - 8))
+            card._sync_height(wrap_width=wrap_w)
         if self.feed_container.layout() is not None:
             self.feed_container.layout().invalidate()
             self.feed_container.layout().activate()
@@ -4471,15 +4899,7 @@ class OverlayWindow(QMainWindow):
 
     def _toggle_hints_expanded(self) -> None:
         self._hints_expanded = not getattr(self, "_hints_expanded", False)
-        if self._hints_expanded:
-            self.hint_label.setText(
-                "Ctrl+Shift+M Call · Ctrl+Shift+S Screen · Ctrl+Shift+X Click-Thru · Ctrl+Shift+K Focus · "
-                "Ctrl+Shift+Space Flush · Ctrl+Shift+P Settings · Ctrl+Shift+C Clear · Ctrl+Shift+H Hide"
-            )
-        else:
-            self.hint_label.setText(
-                "Ctrl+Shift+M Call  ·  Ctrl+Shift+S Screen  ·  Ctrl+Shift+X Click-Thru  ·  Ctrl+Shift+K Focus"
-            )
+        self._refresh_hint_label_text()
 
     def consume_followup_mode(self) -> bool:
         """Return True and reset Follow-up toggle if armed for the incoming question."""
@@ -4577,8 +4997,8 @@ class OverlayWindow(QMainWindow):
 
         delta = global_pos - self._resize_start_pos
         geo = QRect(self._resize_start_geo)
-        min_w = self.minimumWidth() or 380
-        min_h = self.minimumHeight() or 200
+        min_w = self.minimumWidth() or 340
+        min_h = self.minimumHeight() or 220
 
         # Horizontal resizing
         if "left" in self._resize_edge:
@@ -4598,6 +5018,7 @@ class OverlayWindow(QMainWindow):
 
         self.setGeometry(geo)
         self._update_responsive_layout(geo.width())
+        self._sync_feed_geometry()
 
     def _stop_resize(self) -> None:
         self._resize_edge = None

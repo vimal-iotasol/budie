@@ -776,6 +776,8 @@ class Application:
         dialog.context_saved.connect(self._on_context_updated)
         dialog.audio_settings_saved.connect(self._on_audio_settings_updated)
         dialog.window_settings_saved.connect(self._on_window_settings_updated)
+        dialog.ui_opacity_changed.connect(self._on_opacity_preview)
+        dialog.ui_opacity_saved.connect(self._on_opacity_saved)
         dialog.kb_doc_added.connect(self._on_kb_doc_added)
         dialog.kb_settings_saved.connect(self._on_kb_settings_updated)
         dialog.kb_indexed.connect(self._on_kb_stream_indexed)
@@ -796,6 +798,30 @@ class Application:
     def _on_context_dialog_closed(self, result: int = 0) -> None:
         """Clean up the dialog reference after it closes."""
         self._context_dialog = None
+        # Revert any un-saved live transparency preview when the dialog is cancelled.
+        if result == 0:
+            try:
+                self.overlay.setWindowOpacity(self.config.ui.opacity)
+            except Exception as exc:
+                logger.debug("Opacity revert skipped: %s", exc)
+
+    def _on_opacity_preview(self, opacity: float) -> None:
+        """Live-preview the overlay transparency while the settings slider is dragged."""
+        try:
+            self.overlay.setWindowOpacity(max(0.30, min(1.0, float(opacity))))
+        except Exception as exc:
+            logger.debug("Opacity preview skipped: %s", exc)
+
+    def _on_opacity_saved(self, opacity: float) -> None:
+        """Persist the chosen overlay transparency and apply it to the window."""
+        value = max(0.30, min(1.0, float(opacity)))
+        self.config.update_window_opacity(value)
+        try:
+            self.overlay.setWindowOpacity(value)
+        except Exception as exc:
+            logger.debug("Opacity apply skipped: %s", exc)
+        self.overlay.set_status(f"Window opacity: {value * 100:.0f}%", "#22c55e")
+        logger.info("Window opacity updated: %.2f", value)
 
     def _ensure_document_retriever(self):
         if self.document_retriever is not None:

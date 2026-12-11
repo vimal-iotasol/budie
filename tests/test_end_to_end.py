@@ -1217,16 +1217,85 @@ class TestBudieE2E(unittest.TestCase):
         overlay.set_analyze_test_active(True)
         self.assertTrue(overlay.btn_solve.isChecked())
 
-        # 5. Resize back to wide -> restores labels with active checked state
-        overlay.resize(640, 400)
+        # 5. Ultra-narrow HUD resize (360x420) -> zero horizontal clipping, icon-only controls, card reflow
+        overlay.set_answer_header("How should we architect multi-region active-active failover?", source_type="call")
+        overlay.set_answer("Use anycast routing with bounded staleness across read replicas and idempotent write tokens.")
+        overlay.set_partial_transcript(
+            "Interviewer asking a very long distributed systems follow-up question that must elide cleanly without pushing the window width"
+        )
+        overlay.resize(360, 420)
+        self.app.processEvents()
+        self.assertEqual(overlay.width(), 360)
+        self.assertTrue(overlay._compact_mode)
+        self.assertEqual(overlay.btn_flush_audio.text(), "")
+        self.assertEqual(overlay.btn_followup.text(), "")
+        self.assertEqual(overlay.btn_copy_latest.text(), "")
+        self.assertEqual(overlay.btn_ask_manual.text(), "")
+        self.assertEqual(overlay.btn_concise_mode.text(), "S")
+        self.assertEqual(overlay.btn_deep_mode.text(), "D")
+        self.assertTrue(len(overlay._turn_cards) >= 1)
+        narrow_card = overlay._turn_cards[0]
+        self.assertLessEqual(narrow_card.width(), 360)
+        self.assertGreaterEqual(narrow_card.txt_answer.height(), int(narrow_card.txt_answer.document().size().height()))
+
+        # 5b. Standard (640) -> Call & Screen + utility text restored, icon-only right dock
+        overlay.resize(640, 440)
         self.app.processEvents()
         self.assertFalse(overlay._compact_mode)
         self.assertEqual(overlay.btn_analyze.text(), "Call")
         self.assertEqual(overlay.btn_solve.text(), "Screen")
+        self.assertEqual(overlay.btn_followup.text(), "Follow-up")
+        self.assertEqual(overlay.btn_copy_latest.text(), "Copy Last")
+        self.assertEqual(overlay.btn_flush_audio.text(), "Flush")
+        self.assertEqual(overlay.btn_ask_manual.text(), "Ask")
+        self.assertEqual(overlay.btn_settings.text(), "")
+
+        # 5c. Wide (1200) -> Top dock & card actions expand cleanly to icons + text labels
+        overlay.resize(1200, 620)
+        self.app.processEvents()
+        self.assertEqual(overlay.btn_clear.text(), "Clear")
+        self.assertEqual(overlay.btn_history.text(), "History")
+        self.assertEqual(overlay.btn_settings.text(), "Settings")
+        self.assertEqual(overlay.btn_click_through.text(), "Click-Thru")
+        self.assertEqual(overlay.btn_concise_mode.text(), "Short")
+        self.assertEqual(overlay.btn_deep_mode.text(), "Deep")
+        wide_card = overlay._turn_cards[0]
+        self.assertEqual(wide_card.btn_card_copy.text(), "Copy")
+        self.assertEqual(wide_card.btn_card_followup.text(), "Follow-up")
 
         overlay.set_analyze_call_active(False)
         overlay.set_analyze_test_active(False)
         overlay.close()
+
+        # 5d. CareerContextDialog & ConversationHistoryDialog responsive scaling
+        from src.ui_overlay import ConversationHistoryDialog
+        settings_dlg = CareerContextDialog(self.config, parent=None)
+        settings_dlg.show()
+        settings_dlg.resize(460, 420)
+        self.app.processEvents()
+        self.assertEqual(settings_dlg.width(), 460)
+        self.assertEqual(settings_dlg.btn_load_resume.text(), "")
+        self.assertEqual(settings_dlg.tabs.tabText(0), "")
+        settings_dlg.resize(760, 580)
+        self.app.processEvents()
+        self.assertEqual(settings_dlg.tabs.tabText(0), "AI Provider")
+        self.assertEqual(settings_dlg.btn_load_resume.text(), "Load File (PDF/DOCX/TXT)")
+        self.assertEqual(settings_dlg.btn_save.text(), "Save && Activate Context")
+        settings_dlg.close()
+
+        hist_dlg = ConversationHistoryDialog(store=None, parent=None)
+        hist_dlg.show()
+        hist_dlg.resize(500, 440)
+        self.app.processEvents()
+        self.assertEqual(hist_dlg.splitter.orientation(), Qt.Orientation.Vertical)
+        self.assertEqual(hist_dlg.btn_load_overlay.text(), "")
+        self.assertEqual(hist_dlg.btn_export_study.text(), "")
+        hist_dlg.resize(820, 560)
+        self.app.processEvents()
+        self.assertEqual(hist_dlg.splitter.orientation(), Qt.Orientation.Horizontal)
+        self.assertEqual(hist_dlg.btn_load_overlay.text(), "Load into Overlay")
+        self.assertEqual(hist_dlg.btn_export_study.text(), "Export Study Sheet")
+        hist_dlg.close()
 
         # 6. Window Title Similarity & Strict Window Targeting
         configured_title = "ServiceNow Certified System Administrator Exam Questions - Page 5 of 18 - SkillCertPro - Google Chrome"
@@ -2455,6 +2524,57 @@ Option B: Steam power / भाप शक्ति
         ov.close()
 
         print("  [PASS] Analyze Call gate, auto-failover, Whisper prompt, KB docs, profiles, pills & study export verified.")
+
+
+    def test_33_window_opacity_setting(self):
+        """Verify the settings transparency slider live-previews, persists, clamps, and reverts on cancel."""
+        print("\n[Test 33] Testing Window Transparency/Opacity Setting...")
+        import json
+        import tempfile
+
+        tmp = Path(tempfile.mkdtemp())
+
+        # 1. Config updater clamps the value and persists ui.opacity to config.json
+        cfg = load_config(ROOT_DIR)
+        cfg.root_dir = tmp
+        cfg.update_window_opacity(0.5)
+        persisted = json.loads((tmp / "config.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(persisted["ui"]["opacity"], 0.5, places=6)
+        cfg.update_window_opacity(0.05)
+        self.assertEqual(cfg.ui.opacity, 0.30)
+        cfg.update_window_opacity(2.0)
+        self.assertEqual(cfg.ui.opacity, 1.0)
+
+        # 2. CareerContextDialog exposes the slider, seeds it from config, and emits live changes
+        cfg.ui.opacity = 0.80
+        dlg = CareerContextDialog(cfg)
+        self.assertEqual(dlg.slider_opacity.value(), 80)
+        self.assertEqual(dlg.lbl_opacity_value.text(), "80%")
+        previews: list[float] = []
+        dlg.ui_opacity_changed.connect(previews.append)
+        dlg.slider_opacity.setValue(65)
+        self.assertTrue(previews and abs(previews[-1] - 0.65) < 1e-6)
+        self.assertEqual(dlg.lbl_opacity_value.text(), "65%")
+        dlg.close()
+
+        # 3. Application wires live preview + persistence, and reverts un-saved preview on cancel
+        cfg_app = load_config(ROOT_DIR)
+        cfg_app.root_dir = tmp
+        cfg_app.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app = Application(cfg_app)
+        app._configure_ui()
+        app._on_opacity_preview(0.62)
+        self.assertAlmostEqual(app.overlay.windowOpacity(), 0.62, places=2)
+        app._on_opacity_saved(0.55)
+        self.assertAlmostEqual(app.config.ui.opacity, 0.55, places=6)
+        self.assertAlmostEqual(app.overlay.windowOpacity(), 0.55, places=2)
+        app._on_opacity_preview(0.40)
+        app._on_context_dialog_closed(0)
+        self.assertAlmostEqual(app.overlay.windowOpacity(), 0.55, places=2)
+        app.shutdown()
+        app.overlay.close()
+
+        print("  [PASS] Opacity slider previews live, clamps 0.30-1.00, persists, and reverts on cancel.")
 
 
 if __name__ == "__main__":
