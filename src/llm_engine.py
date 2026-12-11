@@ -127,6 +127,7 @@ class LLMWorker(QThread):
     token_received = pyqtSignal(str)
     answer_started = pyqtSignal()
     answer_finished = pyqtSignal(str)
+    provider_switched = pyqtSignal(str, str)
     error = pyqtSignal(str)
 
     def __init__(
@@ -140,6 +141,7 @@ class LLMWorker(QThread):
         max_tokens: int = 1024,
         history: Optional[ConversationHistory] = None,
         document_retriever=None,
+        fallback_providers: Optional[List[Dict[str, str]]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -152,6 +154,7 @@ class LLMWorker(QThread):
         self.max_tokens = max_tokens
         self.history = history or ConversationHistory()
         self.document_retriever = document_retriever
+        self.fallback_providers: List[Dict[str, str]] = list(fallback_providers or [])
 
         self._stop_event = threading.Event()
         self._question: str = ""
@@ -159,6 +162,8 @@ class LLMWorker(QThread):
         self._doc_hits: list = []
         self._doc_preview: str = ""
         self._doc_excerpts: str = ""
+        self._suppress_fallback_mock: bool = False
+        self._last_error_message: str = ""
 
         # Determine if mock mode is required
         if self.provider == "mock":
@@ -241,7 +246,10 @@ class LLMWorker(QThread):
 
         except Exception as exc:
             logger.warning(f"Ollama streaming notice/timeout: {exc}")
-            self.error.emit(f"Local Ollama was slow/swapping model ({exc}). Switched to instant answer.")
+            self._last_error_message = f"Local Ollama was slow/swapping model ({exc})."
+            if self._suppress_fallback_mock and not started_emitted:
+                return
+            self.error.emit(f"{self._last_error_message} Switched to instant answer.")
             # Fallback to resume-grounded mock if local Ollama daemon failed or took >8s
             logger.info("Falling back to local mock answer.")
             self._run_mock(notice="*(Local Ollama took >8s on CPU. Switched to instant answer grounded in candidate resume)*\n\n")
@@ -265,6 +273,7 @@ class LLMWorker(QThread):
         messages.append({"role": "user", "content": self._question})
 
         full_answer: List[str] = []
+        started_emitted = False
         try:
             stream = client.chat.completions.create(
                 model=self.model,
@@ -273,7 +282,6 @@ class LLMWorker(QThread):
                 max_tokens=self.max_tokens,
                 stream=True,
             )
-            self.answer_started.emit()
             for chunk in stream:
                 if self._stop_event.is_set():
                     break
@@ -283,11 +291,17 @@ class LLMWorker(QThread):
                 except Exception:
                     delta = ""
                 if delta:
+                    if not started_emitted:
+                        started_emitted = True
+                        self.answer_started.emit()
                     full_answer.append(delta)
                     self.token_received.emit(delta)
         except Exception as exc:
             logger.error(f"Groq streaming error: {exc}")
-            self.error.emit(f"Groq error: {exc}")
+            self._last_error_message = f"Groq error: {exc}"
+            if self._suppress_fallback_mock and not started_emitted:
+                return
+            self.error.emit(self._last_error_message)
             self._run_mock(notice=f"*(Groq notice: {exc}. Displaying instant grounded STAR response based on resume)*\n\n")
             return
 
@@ -400,7 +414,10 @@ class LLMWorker(QThread):
 
         except Exception as exc:
             logger.error(f"{self.provider} streaming error: {exc}")
-            self.error.emit(f"{self.provider.title()} error: {exc}")
+            self._last_error_message = f"{self.provider.title()} error: {exc}"
+            if self._suppress_fallback_mock and not started_emitted:
+                return
+            self.error.emit(self._last_error_message)
             self._run_mock(notice=f"*({self.provider.title()} unavailable: {exc}. Displaying instant grounded STAR response based on resume)*\n\n")
             return
 
@@ -458,7 +475,10 @@ class LLMWorker(QThread):
                             continue
         except Exception as exc:
             logger.error(f"Anthropic streaming error: {exc}")
-            self.error.emit(f"Anthropic error: {exc}")
+            self._last_error_message = f"Anthropic error: {exc}"
+            if self._suppress_fallback_mock and not started_emitted:
+                return
+            self.error.emit(self._last_error_message)
             self._run_mock(notice=f"*(Anthropic error: {exc}. Displaying instant grounded STAR response based on resume)*\n\n")
             return
 
@@ -612,6 +632,22 @@ class LLMWorker(QThread):
         except Exception as exc:
             logger.warning("Local document retrieval failed; continuing without documents: %s", exc)
 
+    def _execute_provider(self, provider: str) -> bool:
+        """Dispatch single provider attempt; return True if response was completed/handled."""
+        self._last_error_message = ""
+        if provider == "ollama":
+            self._run_ollama()
+        elif provider == "groq":
+            self._run_groq()
+        elif provider in ("openai", "openrouter", "opencode", "ornith", "nvidia"):
+            self._run_openai()
+        elif provider == "anthropic":
+            self._run_anthropic()
+        else:
+            self._run_mock()
+            return True
+        return not bool(self._last_error_message)
+
     def run(self) -> None:
         if not self._question:
             return
@@ -620,15 +656,36 @@ class LLMWorker(QThread):
 
         if self._mock_mode:
             self._run_mock()
-        elif self.provider == "ollama":
-            self._run_ollama()
-        elif self.provider == "groq":
-            self._run_groq()
-        elif self.provider in ("openai", "openrouter", "opencode", "ornith", "nvidia"):
-            self._run_openai()
-        elif self.provider == "anthropic":
-            self._run_anthropic()
+        elif not self.fallback_providers:
+            self._execute_provider(self.provider)
         else:
-            self._run_mock()
+            # Try primary provider first; if it fails before streaming, fail over through configured providers
+            self._suppress_fallback_mock = True
+            ok = self._execute_provider(self.provider)
+            if not ok and not self._stop_event.is_set():
+                first_err = self._last_error_message or f"{self.provider} unavailable"
+                orig_state = (self.provider, self.base_url, self.api_key, self.model)
+                for fb in self.fallback_providers:
+                    if self._stop_event.is_set():
+                        break
+                    fb_prov = (fb.get("provider") or "").lower().strip()
+                    if not fb_prov:
+                        continue
+                    self.provider = fb_prov
+                    self.base_url = (fb.get("base_url") or self.base_url).rstrip("/")
+                    self.api_key = (fb.get("api_key") or "").strip()
+                    self.model = fb.get("model") or self.model
+                    logger.warning("Failing over LLM from '%s' -> '%s' (%s)", orig_state[0], fb_prov, first_err)
+                    self.provider_switched.emit(fb_prov, first_err)
+                    ok = self._execute_provider(fb_prov)
+                    if ok:
+                        break
+                self.provider, self.base_url, self.api_key, self.model = orig_state
+
+            self._suppress_fallback_mock = False
+            if not ok and not self._stop_event.is_set():
+                final_err = self._last_error_message or "All configured AI providers unavailable."
+                self.error.emit(final_err)
+                self._run_mock(notice=f"*({final_err} Displaying instant offline grounded response)*\n\n")
 
         logger.info("LLMWorker finished execution.")

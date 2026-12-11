@@ -33,7 +33,7 @@ try:
     from .intelligent_agent import IntelligentAssessmentAgent
     from .llm_engine import ConversationHistory, LLMWorker
     from .screen_solver import ScreenSolverWorker
-    from .transcriber import TranscriberWorker
+    from .transcriber import TranscriberWorker, build_dynamic_domain_prompt
     from .ui_overlay import CareerContextDialog, ConversationHistoryDialog, OverlayWindow
     from .window_utils import get_window_bounds, find_window_by_title, find_test_or_browser_window
 except ImportError:
@@ -43,7 +43,7 @@ except ImportError:
     from src.intelligent_agent import IntelligentAssessmentAgent
     from src.llm_engine import ConversationHistory, LLMWorker
     from src.screen_solver import ScreenSolverWorker
-    from src.transcriber import TranscriberWorker
+    from src.transcriber import TranscriberWorker, build_dynamic_domain_prompt
     from src.ui_overlay import CareerContextDialog, ConversationHistoryDialog, OverlayWindow
     from src.window_utils import get_window_bounds, find_window_by_title, find_test_or_browser_window
 
@@ -65,6 +65,7 @@ class HotkeyBridge(QObject):
     toggle_visibility = pyqtSignal()
     toggle_click_through = pyqtSignal()
     open_settings = pyqtSignal()
+    focus_manual = pyqtSignal()
 
 
 class Application:
@@ -168,17 +169,46 @@ class Application:
             model_name=self.config.llm.text_model,
         )
         self.overlay.set_resume_context(parse_resume_summary(self.config.resume_text))
-        self.overlay.set_status("Listening", "#22c55e")
+        self.overlay.set_status("Call Analysis: OFF (Paused)", "#9ca3af")
+        self.overlay.caption_label.setText("Audio listening paused · Click 'Analyze Call' to activate")
         self._analyze_call_active = False
         self.overlay.set_analyze_call_active(False)
         self._analyze_test_active = False
         self.overlay.set_analyze_test_active(False)
+        self.overlay.set_concise_mode(bool(getattr(self.config, "concise_answer", True)))
         self.overlay.request_context_dialog.connect(self._open_context_dialog)
         self.overlay.request_history_dialog.connect(self._open_history_dialog)
         self.overlay.request_analyze_media.connect(self._analyze_media)
         self.overlay.request_screen_solve.connect(self._screen_solve)
         self.overlay.request_manual_question.connect(self._on_manual_question)
+        self.overlay.request_force_answer.connect(self._force_answer)
+        self.overlay.request_toggle_concise.connect(self._on_concise_mode_toggled)
         self.overlay.history_cleared.connect(self._on_history_cleared)
+        self.overlay.theme_changed.connect(self._on_theme_changed)
+
+    def _on_theme_changed(self, theme_name: str) -> None:
+        clean = "dark" if str(theme_name).lower().strip() == "dark" else "light"
+        if getattr(self.config, "ui", None) is not None:
+            self.config.ui.theme = clean
+        if getattr(self.overlay, "current_theme", clean) != clean:
+            self.overlay.apply_theme(clean)
+        ctx = getattr(self, "_context_dialog", None)
+        if ctx is not None and getattr(ctx, "_theme", None) != clean:
+            try:
+                ctx.apply_theme(clean)
+            except RuntimeError:
+                self._context_dialog = None
+        hist = getattr(self, "_history_dialog", None)
+        if hist is not None and getattr(hist, "_theme", None) != clean:
+            try:
+                hist.apply_theme(clean)
+            except RuntimeError:
+                self._history_dialog = None
+
+    def _on_concise_mode_toggled(self, concise: bool) -> None:
+        self.config.concise_answer = bool(concise)
+        label = "Short (quick-speak)" if concise else "Deep (detailed)"
+        self.overlay.set_status(f"Answer Mode: {label}", "#6366f1")
 
     def _start_audio_pipeline(self) -> None:
         # 1. Audio capture (plain thread -> enqueues PCM chunks).
@@ -193,6 +223,10 @@ class Application:
         )
 
         # 2. Transcriber (QThread -> emits partial/final transcript signals).
+        domain_prompt = build_dynamic_domain_prompt(
+            self.config.resume_text,
+            self.config.job_description_text,
+        )
         self.transcriber_worker = TranscriberWorker(
             audio_queue=self.audio_queue,
             api_key=self.config.deepgram_api_key,
@@ -201,14 +235,29 @@ class Application:
             whisper_model=getattr(self.config.transcriber, "whisper_model", "tiny.en"),
             endpointing=self.config.transcriber.endpointing,
             sample_rate=audio_cfg.sample_rate,
+            domain_prompt=domain_prompt,
         )
-        self.transcriber_worker.partial_transcript.connect(self.overlay.set_partial_transcript)
-        self.transcriber_worker.final_transcript.connect(self._on_final_transcript)
+        self.transcriber_worker.partial_transcript.connect(self._on_transcriber_partial)
+        self.transcriber_worker.final_transcript.connect(self._on_transcriber_final)
         self.transcriber_worker.error.connect(lambda msg: self.overlay.set_status(f"STT error: {msg[:40]}", "#ef4444"))
+
+        if not self._analyze_call_active:
+            self.audio_worker.pause_capture()
 
         self.transcriber_worker.start()
         # Start audio capture after transcriber is ready to consume.
         self.audio_worker.start()
+
+    def _on_transcriber_partial(self, text: str) -> None:
+        if not self._analyze_call_active:
+            return
+        self.overlay.set_partial_transcript(text)
+
+    def _on_transcriber_final(self, transcript: str) -> None:
+        if not self._analyze_call_active:
+            logger.debug("Ignoring live call transcript while Analyze Call is OFF: '%s'", transcript[:60])
+            return
+        self._on_final_transcript(transcript)
 
     # -------------------------------------------------------- LLM trigger
     _QUESTION_STARTERS = frozenset({
@@ -292,19 +341,36 @@ class Application:
         self.overlay.set_status("Generating answer...", "#3b82f6")
 
         llm_cfg = self.config.llm
+        sys_prompt = self.config.system_prompt
+        if getattr(self.config, "concise_answer", False):
+            sys_prompt = (
+                "RESPONSE STYLE: Keep the answer extra concise (3-4 punchy bullet points under 90 words) "
+                "so the candidate can scan and speak immediately.\n\n" + sys_prompt
+            )
+        if self.overlay.consume_followup_mode():
+            sys_prompt = (
+                "FOLLOW-UP MODE: Treat this question as a direct follow-up to the immediately preceding "
+                "conversation turn. Preserve assumptions, numbers, and design choices unless the question changes them.\n\n"
+                + sys_prompt
+            )
+
         self.llm_worker = LLMWorker(
             provider=self.config.active_provider,
             base_url=self.config.provider_base_url,
             api_key=self.config.provider_api_key,
-            system_prompt=self.config.system_prompt,
+            system_prompt=sys_prompt,
             model=llm_cfg.text_model,
             temperature=llm_cfg.temperature,
             max_tokens=llm_cfg.max_tokens,
             history=self.history,
             document_retriever=self.document_retriever,
+            fallback_providers=self.config.get_fallback_providers(),
         )
         self.llm_worker.doc_context_found.connect(self.overlay.set_doc_context)
         self.llm_worker.answer_started.connect(lambda: self.overlay.set_status("Answering...", "#22c55e"))
+        self.llm_worker.provider_switched.connect(
+            lambda new_p, _err: self.overlay.set_status(f"Failover: {new_p.upper()}", "#f59e0b")
+        )
         self.llm_worker.token_received.connect(self.overlay.append_answer_token)
         self.llm_worker.answer_finished.connect(
             lambda ans, q=clean, s=source_type: self._on_answer_finished(ans, q, s)
@@ -388,6 +454,10 @@ class Application:
             mapping[hk.analyze_media] = lambda: self.hotkey_bridge.analyze_media.emit()
         else:
             mapping["<ctrl>+<shift>+m"] = lambda: self.hotkey_bridge.analyze_media.emit()
+        if hasattr(hk, "focus_manual") and hk.focus_manual:
+            mapping[hk.focus_manual] = lambda: self.hotkey_bridge.focus_manual.emit()
+        else:
+            mapping["<ctrl>+<shift>+k"] = lambda: self.hotkey_bridge.focus_manual.emit()
 
         try:
             self._hotkey_listener = keyboard.GlobalHotKeys(mapping)
@@ -403,10 +473,14 @@ class Application:
         self.hotkey_bridge.toggle_visibility.connect(self._toggle_visibility)
         self.hotkey_bridge.toggle_click_through.connect(self.overlay.toggle_click_through)
         self.hotkey_bridge.open_settings.connect(self._open_context_dialog)
+        self.hotkey_bridge.focus_manual.connect(self.overlay.focus_manual_question_input)
         logger.info("Global hotkeys registered")
 
     def _force_answer(self) -> None:
-        """Force-trigger an immediate answer from live caption or recent loopback audio."""
+        """Force-trigger an immediate answer from live caption, active speech buffer, or recent audio."""
+        if self._analyze_call_active and self.audio_worker is not None:
+            if self.audio_worker.flush_current_utterance():
+                return
         text = self.overlay.caption_label.text().replace("🎙 ", "").strip()
         is_placeholder = (
             not text
@@ -418,7 +492,7 @@ class Application:
         # Also record tokens into answer-echo suppression when streaming finishes early/partially
         if not is_placeholder:
             self._on_final_transcript(text, force=True)
-        else:
+        elif self._analyze_call_active:
             self._run_analyze_media()
 
     def _analyze_media(self) -> None:
@@ -619,6 +693,7 @@ class Application:
             pre_captured_img=pre_img,
             last_question=self._last_question,
             last_answer=self._last_answer,
+            fallback_providers=self.config.get_fallback_providers() if hasattr(self.config, "get_fallback_providers") else [],
         )
         self.screen_solver.status.connect(lambda s: self.overlay.set_status(s, "#3b82f6"))
         self.screen_solver.question_detected.connect(self._on_question_detected)
@@ -655,8 +730,10 @@ class Application:
             self._history_dialog.raise_()
             self._history_dialog.activateWindow()
             return
-        dialog = ConversationHistoryDialog(self.conversation_store, parent=None)
+        theme = getattr(self.overlay, "current_theme", getattr(self.config.ui, "theme", "light"))
+        dialog = ConversationHistoryDialog(self.conversation_store, parent=None, theme=theme)
         dialog.load_session_requested.connect(self._on_load_history_session)
+        dialog.theme_changed.connect(self._on_theme_changed)
         dialog.finished.connect(lambda _res=0: setattr(self, "_history_dialog", None))
         self._history_dialog = dialog
         dialog.show()
@@ -687,10 +764,13 @@ class Application:
         # NOTE: parent=None so the dialog is a truly independent top-level window.
         # Passing the overlay as parent would inherit its Tool / AlwaysOnTop flags
         # on Windows, which strips the minimize/maximize buttons and keeps it on top.
-        dialog = CareerContextDialog(self.config, parent=None)
+        theme = getattr(self.overlay, "current_theme", getattr(self.config.ui, "theme", "light"))
+        dialog = CareerContextDialog(self.config, parent=None, theme=theme)
         dialog.context_saved.connect(self._on_context_updated)
         dialog.audio_settings_saved.connect(self._on_audio_settings_updated)
         dialog.window_settings_saved.connect(self._on_window_settings_updated)
+        dialog.kb_doc_added.connect(self._on_kb_doc_added)
+        dialog.theme_changed.connect(self._on_theme_changed)
         # Keep a reference so the dialog is not garbage collected while open.
         self._context_dialog = dialog
         # The dialog manages its own always-on-top state (see CareerContextDialog.
@@ -708,6 +788,31 @@ class Application:
         """Clean up the dialog reference after it closes."""
         self._context_dialog = None
 
+    def _on_kb_doc_added(self, file_path: str) -> None:
+        """Index a user-selected .md/.txt/.pdf/.docx file directly into the knowledge base."""
+        if not file_path:
+            return
+        if self.document_retriever is None:
+            try:
+                from src.document_retriever import DocumentRetriever
+                idx_path = self.config.root_dir / self.config.knowledge.index_path
+                docs_dir = self.config.root_dir / self.config.knowledge.docs_dir
+                self.document_retriever = DocumentRetriever(
+                    index_path=idx_path,
+                    top_k=self.config.knowledge.top_k,
+                    max_context_chars=self.config.knowledge.max_context_chars,
+                    docs_dir=docs_dir if docs_dir.is_dir() else None,
+                )
+            except Exception as exc:
+                self.overlay.set_status(f"KB init error: {exc}", "#ef4444")
+                return
+        added = self.document_retriever.add_document_file(file_path)
+        fname = Path(file_path).name
+        if added > 0:
+            self.overlay.set_status(f"KB indexed {fname} ({added} sections)", "#22c55e")
+        else:
+            self.overlay.set_status(f"No readable text in {fname}", "#f59e0b")
+
     def _on_window_settings_updated(
         self, target_window: str, solver_mode: str,
         auto_click_answer: bool = False, concise_answer: bool = False,
@@ -719,6 +824,7 @@ class Application:
             auto_click_answer=auto_click_answer,
             concise_answer=concise_answer,
         )
+        self.overlay.set_concise_mode(concise_answer)
         behaviour = []
         if concise_answer:
             behaviour.append("concise")
@@ -761,6 +867,8 @@ class Application:
             rms_threshold=audio_cfg.rms_threshold,
             device_name=audio_cfg.device_name,
         )
+        if not self._analyze_call_active:
+            self.audio_worker.pause_capture()
         self.audio_worker.start()
         device_label = audio_cfg.device_name or "default speaker"
         self.overlay.set_status(f"Audio: {device_label}", "#22c55e")
@@ -792,6 +900,10 @@ class Application:
             model_name=self.config.llm.text_model,
         )
         self.overlay.set_resume_context(parse_resume_summary(self.config.resume_text))
+        if self.transcriber_worker is not None and hasattr(self.transcriber_worker, "set_domain_prompt"):
+            self.transcriber_worker.set_domain_prompt(
+                build_dynamic_domain_prompt(self.config.resume_text, self.config.job_description_text)
+            )
         self.overlay.set_status(f"Context updated: {provider.upper()}", "#22c55e")
         logger.info(
             "Context and provider updated at runtime: provider=%s, model=%s, resume_len=%d",

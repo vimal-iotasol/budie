@@ -229,7 +229,7 @@ class TestBudieE2E(unittest.TestCase):
         self.assertTrue(bool(flags & Qt.WindowType.Tool), "Must be hidden from taskbar (Tool flag)")
         self.assertTrue(bool(flags & Qt.WindowType.WindowDoesNotAcceptFocus), "Must never accept focus (prevents tab switch)")
         self.assertTrue(overlay.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating), "Must show without activating")
-        self.assertEqual(overlay.stealth_badge.text(), "🛡 Stealth ON")
+        self.assertIn("Stealth ON", overlay.stealth_badge.toolTip())
         self.assertEqual(overlay.btn_analyze.focusPolicy(), Qt.FocusPolicy.NoFocus)
         self.assertEqual(overlay.btn_settings.focusPolicy(), Qt.FocusPolicy.NoFocus)
 
@@ -747,7 +747,7 @@ class TestBudieE2E(unittest.TestCase):
         self.app.processEvents()
 
         self.assertTrue(hasattr(test_overlay, "btn_solve"))
-        self.assertEqual(test_overlay.btn_solve.text(), "📝 Analyze Test")
+        self.assertEqual(test_overlay.btn_solve.text(), "Screen")
         self.assertEqual(
             test_overlay.btn_solve.focusPolicy(),
             Qt.FocusPolicy.NoFocus,
@@ -893,29 +893,29 @@ class TestBudieE2E(unittest.TestCase):
 
         # 1. Test Analyze Call button toggling
         self.assertFalse(app._analyze_call_active)
-        self.assertIn("Analyze Call", app.overlay.btn_analyze.text())
+        self.assertEqual(app.overlay.btn_analyze.text(), "Call")
 
         # Toggle ON
         app._analyze_media()
         self.assertTrue(app._analyze_call_active)
-        self.assertIn("ON", app.overlay.btn_analyze.text())
-        self.assertTrue(any(w in app.overlay.status_label.text() for w in ["Listening", "Analyzing", "Generating", "Answering"]))
+        self.assertTrue(app.overlay.btn_analyze.isChecked())
+        self.assertTrue(any(w in app.overlay.status_label.text() for w in ["Listening", "Live Call", "Analyzing", "Generating", "Answering"]))
 
         # Toggle OFF
         app._analyze_media()
         self.assertFalse(app._analyze_call_active)
-        self.assertIn("OFF", app.overlay.btn_analyze.text())
+        self.assertFalse(app.overlay.btn_analyze.isChecked())
         self.assertIn("Paused", app.overlay.status_label.text())
         print("  [PASS] Analyze Call button activate/deactivate toggle verified.")
 
         # 2. Test Analyze Test button toggling
         self.assertFalse(app._analyze_test_active)
-        self.assertIn("Analyze Test", app.overlay.btn_solve.text())
+        self.assertEqual(app.overlay.btn_solve.text(), "Screen")
 
         # Toggle ON
         app._screen_solve()
         self.assertTrue(app._analyze_test_active)
-        self.assertIn("ON", app.overlay.btn_solve.text())
+        self.assertTrue(app.overlay.btn_solve.isChecked())
         self.assertIsNotNone(app._analyze_test_timer)
         self.assertTrue(app._analyze_test_timer.isActive())
         self.assertEqual(app._analyze_test_timer.interval(), 4000, "Periodic timer must be set to 4000ms (4 seconds)")
@@ -925,14 +925,14 @@ class TestBudieE2E(unittest.TestCase):
         app._screen_solve()
         self.assertFalse(app._analyze_test_active)
         self.assertFalse(app._analyze_test_timer.isActive())
-        self.assertEqual(app.overlay.btn_solve.text(), "📝 Analyze Test")
+        self.assertFalse(app.overlay.btn_solve.isChecked())
         print("  [PASS] Analyze Test button activate/deactivate toggle and periodic timer verified.")
 
         # 3. Test Click-Through & Stealth Toggles
         self.assertFalse(app.overlay._click_through)
         app.overlay.toggle_click_through()
         self.assertTrue(app.overlay._click_through)
-        self.assertIn("ON", app.overlay.btn_click_through.text())
+        self.assertTrue(app.overlay.btn_click_through.isChecked())
         app.overlay.toggle_click_through()
         self.assertFalse(app.overlay._click_through)
 
@@ -940,10 +940,10 @@ class TestBudieE2E(unittest.TestCase):
         self.assertTrue(getattr(app.overlay, "_stealth_active", True))
         app.overlay.toggle_stealth_mode()
         self.assertFalse(getattr(app.overlay, "_stealth_active", True))
-        self.assertIn("OFF", app.overlay.stealth_badge.text())
+        self.assertIn("OFF", app.overlay.stealth_badge.toolTip())
         app.overlay.toggle_stealth_mode()
         self.assertTrue(getattr(app.overlay, "_stealth_active", True))
-        self.assertIn("ON", app.overlay.stealth_badge.text())
+        self.assertIn("ON", app.overlay.stealth_badge.toolTip())
         print("  [PASS] Click-Through and Stealth badge toggle verified.")
 
         # 4. Test Topological OCR Sorting on scrambled boxes
@@ -1028,12 +1028,12 @@ class TestBudieE2E(unittest.TestCase):
 
         # 1. Initially disabled
         self.assertFalse(overlay._click_through)
-        self.assertEqual(overlay.btn_click_through.text(), "🖱️ Click-Thru")
+        self.assertFalse(overlay.btn_click_through.isChecked())
 
         # 2. Toggle ON
         overlay.toggle_click_through()
         self.assertTrue(overlay._click_through)
-        self.assertIn("ON", overlay.btn_click_through.text())
+        self.assertTrue(overlay.btn_click_through.isChecked())
         self.assertIn("Ctrl+Shift+X", overlay.btn_click_through.toolTip())
         self.assertTrue(overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
         self.assertIsNotNone(overlay._click_through_hover_timer)
@@ -1060,7 +1060,7 @@ class TestBudieE2E(unittest.TestCase):
         self.assertFalse(overlay._click_through)
         self.assertFalse(overlay._click_through_suspended)
         self.assertFalse(overlay.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
-        self.assertEqual(overlay.btn_click_through.text(), "🖱️ Click-Thru")
+        self.assertFalse(overlay.btn_click_through.isChecked())
         self.assertFalse(overlay._click_through_hover_timer.isActive())
 
         # 5. Test Escape Key Disabling
@@ -1132,6 +1132,16 @@ class TestBudieE2E(unittest.TestCase):
         self.assertFalse(overlay._is_maximized_custom)
         self.assertEqual(overlay.width(), start_w + 60)
 
+        # 4b. Test TurnCardWidget fills overlay width cleanly on widen/narrow resize without cropping
+        overlay.set_answer_header("How does distributed cache invalidation work?", source_type="call")
+        overlay.set_answer(" ".join(f"Token_{i}_distributed_cache_architecture" for i in range(1, 30)))
+        overlay.resize(1000, 650)
+        self.app.processEvents()
+        self.assertTrue(len(overlay._turn_cards) >= 1)
+        card = overlay._turn_cards[0]
+        self.assertGreaterEqual(card.width(), 900, "Turn card must expand to match wide overlay width")
+        self.assertGreaterEqual(card.txt_answer.height(), int(card.txt_answer.document().size().height()))
+
         # 5. Test Minimize
         overlay.minimize_window()
         self.assertTrue(overlay.isMinimized())
@@ -1171,48 +1181,48 @@ class TestBudieE2E(unittest.TestCase):
         overlay.show()
         self.app.processEvents()
 
-        # 1. Standard / Wide size (600px) -> action buttons must be text-based
+        # 1. Standard / Wide size (600px) -> Call & Screen capsule shows labels + SVG icons
         overlay.resize(600, 400)
         self.app.processEvents()
         self.assertFalse(overlay._compact_mode)
-        self.assertIn("Analyze Call", overlay.btn_analyze.text())
-        self.assertIn("Analyze Test", overlay.btn_solve.text())
-        self.assertIn("Click-Thru", overlay.btn_click_through.text())
-        self.assertIn("Resume & AI", overlay.btn_settings.text())
+        self.assertEqual(overlay.btn_analyze.text(), "Call")
+        self.assertEqual(overlay.btn_solve.text(), "Screen")
+        self.assertFalse(overlay.btn_click_through.icon().isNull())
+        self.assertFalse(overlay.btn_settings.icon().isNull())
 
-        # 2. Resized manually to smaller size (e.g. 450px) -> action buttons must be icon-based
-        overlay.resize(450, 400)
+        # 2. Resized manually to smaller size (e.g. 430px) -> capsule buttons collapse to SVG icons cleanly
+        overlay.resize(430, 400)
         self.app.processEvents()
         self.assertTrue(overlay._compact_mode)
-        self.assertEqual(overlay.btn_analyze.text(), "🎧")
-        self.assertEqual(overlay.btn_solve.text(), "📝")
-        self.assertEqual(overlay.btn_click_through.text(), "🖱️")
-        self.assertEqual(overlay.btn_settings.text(), "⚙")
+        self.assertEqual(overlay.btn_analyze.text(), "")
+        self.assertEqual(overlay.btn_solve.text(), "")
+        self.assertFalse(overlay.btn_analyze.icon().isNull())
+        self.assertFalse(overlay.btn_solve.icon().isNull())
 
-        # 3. Verify manual edge drag resizing to smaller size also triggers icon-based mode
+        # 3. Verify manual edge drag resizing to smaller size also triggers compact icon-only mode
         overlay.resize(600, 400)
         self.app.processEvents()
         self.assertFalse(overlay._compact_mode)
         overlay._start_resize("right", QPoint(600, 400))
-        overlay._handle_resize_move(QPoint(480, 400))
+        overlay._handle_resize_move(QPoint(440, 400))
         overlay._stop_resize()
-        self.assertEqual(overlay.width(), 480)
+        self.assertEqual(overlay.width(), 440)
         self.assertTrue(overlay._compact_mode)
-        self.assertEqual(overlay.btn_analyze.text(), "🎧")
-        self.assertEqual(overlay.btn_solve.text(), "📝")
+        self.assertEqual(overlay.btn_analyze.text(), "")
+        self.assertEqual(overlay.btn_solve.text(), "")
 
         # 4. Active state in compact mode
         overlay.set_analyze_call_active(True)
-        self.assertEqual(overlay.btn_analyze.text(), "🟢 🎧")
+        self.assertTrue(overlay.btn_analyze.isChecked())
         overlay.set_analyze_test_active(True)
-        self.assertEqual(overlay.btn_solve.text(), "🟢 📝")
+        self.assertTrue(overlay.btn_solve.isChecked())
 
-        # 5. Resize back to wide -> restores full text with active indicators
+        # 5. Resize back to wide -> restores labels with active checked state
         overlay.resize(640, 400)
         self.app.processEvents()
         self.assertFalse(overlay._compact_mode)
-        self.assertIn("Call Analysis (ON)", overlay.btn_analyze.text())
-        self.assertIn("Test Analysis (ON)", overlay.btn_solve.text())
+        self.assertEqual(overlay.btn_analyze.text(), "Call")
+        self.assertEqual(overlay.btn_solve.text(), "Screen")
 
         overlay.set_analyze_call_active(False)
         overlay.set_analyze_test_active(False)
@@ -1701,6 +1711,51 @@ class TestBudieE2E(unittest.TestCase):
         worker.concise_answer = True
         worker._solve_with_extracted_question(q_stem, options, raw_mygov_ocr)
         self.assertIn("Option A", solved_answers[-1])
+
+        # 5. Regression checks for MyGov fullwidth '？', wrapped Hindi mojibake, leading 'OOcean' preservation, & real OCR word spaces
+        garbled_mygov = (
+            "1. Question\n"
+            "Which instrument measures the direction of wind？/afa？\n"
+            "Wind vane/q\n"
+            "O Anemometer/-le\n"
+            "OOcean currents / 3\n"
+            "O Solar radiation/I q\n"
+        )
+        g_q, g_opts, _ = extract_test_question_and_options(garbled_mygov)
+        self.assertEqual(g_q, "Which instrument measures the direction of wind?")
+        self.assertEqual(g_opts, [
+            "Option A: Wind vane",
+            "Option B: Anemometer",
+            "Option C: Ocean currents",
+            "Option D: Solar radiation",
+        ])
+
+        # 6. End-to-end rendered image OCR with Tesseract word-spacing preservation
+        try:
+            from PIL import Image, ImageDraw, ImageFont
+            img = Image.new("RGB", (1100, 480), "white")
+            draw = ImageDraw.Draw(img)
+            font = ImageFont.truetype("C:/Windows/Fonts/Nirmala.ttc", 16)
+            for idx_line, txt_line in enumerate([
+                "1. Question",
+                "Which instrument measures the direction of wind? / हवा की दिशा मापने वाला यंत्र कौन सा है?",
+                "O Wind vane / वात दिग्दर्शक",
+                "O Anemometer / एनीमोमीटर",
+                "O Ocean currents / महासागरीय धाराएँ",
+                "O Solar radiation / सौर विकिरण",
+            ]):
+                draw.text((40, 30 + idx_line * 42), txt_line, fill="black", font=font)
+            ocr_out = worker._ocr_screen(img)
+            img_q, img_opts, _ = extract_test_question_and_options(ocr_out)
+            self.assertEqual(img_q, "Which instrument measures the direction of wind?")
+            self.assertEqual(img_opts, [
+                "Option A: Wind vane",
+                "Option B: Anemometer",
+                "Option C: Ocean currents",
+                "Option D: Solar radiation",
+            ])
+        except OSError:
+            pass
 
         print("  [PASS] MyGov Quiz window tracking, question extraction, and accurate answer verified.")
 
@@ -2221,6 +2276,185 @@ Option B: Steam power / भाप शक्ति
         self.assertFalse(TranscriberWorker._looks_incomplete_fragment("What is a Business Rule?"))
 
         print("  [PASS] Manual question bar, jump-free scroll pinning, and anti-cutoff VAD verified.")
+
+    def test_32_call_gate_failover_kb_profiles_and_study_sheet(self):
+        """Verify Analyze Call gate, auto-failover, dynamic Whisper prompt, acronym KB search, profiles, overlay pills & study sheet export."""
+        print("\n[Test 32] Testing Analyze Call Gate, Failover, KB Ingestion, Profiles, Overlay Pills & Study Export...")
+        import tempfile
+        import docx as _docx
+        from src.audio_capture import DISCARD_UTTERANCE
+        from src.config_loader import UIConfig
+        from src.conversation_store import ConversationStore
+        from src.document_retriever import DocumentRetriever
+        from src.transcriber import build_dynamic_domain_prompt
+        from src.ui_overlay import ConversationHistoryDialog
+
+        # 1. Analyze Call gate: paused AudioCaptureWorker ignores browser/video audio & flushes on demand
+        q_gate: "queue.Queue[object]" = queue.Queue()
+        cap = AudioCaptureWorker(audio_queue=q_gate, sample_rate=16000)
+        voice_frame = (0.08 * np.sin(2 * np.pi * 320 * np.linspace(0, 0.15, 2400))).astype(np.float32)
+
+        cap.pause_capture()
+        while not q_gate.empty():
+            q_gate.get_nowait()
+        cap._process_frame(voice_frame, mic_rms=0.0)
+        self.assertFalse(cap.is_speaking, "Paused worker must NOT enter speaking state on browser video audio")
+        self.assertTrue(q_gate.empty(), "Paused worker must NOT enqueue audio chunks")
+
+        cap.resume_capture()
+        cap._process_frame(voice_frame, mic_rms=0.0)
+        self.assertTrue(cap.is_speaking)
+        self.assertTrue(cap.flush_current_utterance(), "flush_current_utterance must flush buffered speech immediately")
+        flushed = []
+        while not q_gate.empty():
+            flushed.append(q_gate.get_nowait())
+        self.assertIn(END_OF_QUESTION, flushed)
+
+        # Gated Application callbacks ignore transcriber transcripts while Analyze Call is OFF
+        cfg_gate = load_config(ROOT_DIR)
+        cfg_gate.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        app_gate = Application(cfg_gate)
+        app_gate._configure_ui()
+        app_gate._analyze_call_active = False
+        app_gate._on_transcriber_partial("YouTube video playing in browser")
+        app_gate._on_transcriber_final("What is playing in this browser video right now?")
+        self.assertNotIn("browser video", app_gate.overlay.caption_label.text())
+        self.assertEqual(app_gate.overlay.answer_view.toPlainText(), "")
+        app_gate.shutdown()
+        app_gate.overlay.close()
+
+        # 2. Automatic AI Provider Failover Chain
+        cfg_fb = load_config(ROOT_DIR)
+        cfg_fb.groq_api_key = "gsk_backup_test"
+        cfg_fb.openrouter_api_key = "sk_or_backup_test"
+        cfg_fb.llm.provider = "nvidia"
+        fallbacks = cfg_fb.get_fallback_providers()
+        self.assertEqual([f["provider"] for f in fallbacks[:2]], ["groq", "openrouter"])
+
+        worker_fb = LLMWorker(
+            provider="nvidia",
+            base_url="http://127.0.0.1:1/v1",
+            api_key="nvapi-dummy",
+            model="dummy-model",
+            fallback_providers=[{"provider": "mock", "model": "mock-model", "base_url": "", "api_key": ""}],
+        )
+        switched: list[tuple[str, str]] = []
+        finished_fb: list[str] = []
+        errors_fb: list[str] = []
+        worker_fb.provider_switched.connect(lambda p, r: switched.append((p, r)))
+        worker_fb.answer_finished.connect(finished_fb.append)
+        worker_fb.error.connect(errors_fb.append)
+        worker_fb.ask("Tell me about a time you handled a conflict.")
+        worker_fb.start()
+        t0 = time.time()
+        while not finished_fb and (time.time() - t0 < 10.0):
+            self.app.processEvents()
+            time.sleep(0.02)
+        worker_fb.wait(1000)
+        self.app.processEvents()
+        self.assertTrue(switched and switched[0][0] == "mock")
+        self.assertEqual(errors_fb, [], "Successful failover must suppress terminal error banner")
+        self.assertTrue(finished_fb, "Failover provider must emit finished answer")
+        self.assertGreater(len(finished_fb[0]), 20)
+
+        # 3. Dynamic Whisper domain prompt
+        dyn_prompt = build_dynamic_domain_prompt(
+            resume_text="Implemented GlideAjax, CMDB Discovery, and Kafka pipelines at AcmeCorp.",
+            job_description="Requires ATF automation and ScopedApp API design.",
+        )
+        self.assertIn("AcmeCorp", dyn_prompt)
+        self.assertIn("ScopedApp", dyn_prompt)
+
+        # 4. DocumentRetriever acronym expansion & single-file DOCX/TXT indexing
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            idx_path = root / "kb.sqlite3"
+            retriever = DocumentRetriever(index_path=idx_path, top_k=3)
+            doc_file = root / "runbook.docx"
+            d = _docx.Document()
+            d.add_paragraph("Business Rule Execution Order: Before business rules run before database writes.")
+            d.save(str(doc_file))
+
+            try:
+                added = retriever.add_document_file(doc_file)
+                self.assertGreaterEqual(added, 1)
+                hits = retriever.retrieve_hits("How do I debug a BR failure?")
+                self.assertTrue(any("Business Rule" in h.content for h in hits), "Acronym 'BR' must match Business Rule docs")
+            finally:
+                retriever.close()
+
+            # 5. Career Profiles & Study Sheet Export
+            cfg_prof = load_config(ROOT_DIR)
+            cfg_prof.root_dir = root
+            self.assertTrue(cfg_prof.save_career_profile("ServiceNow Lead", "10y ServiceNow", "Architect JD"))
+            profs = cfg_prof.list_career_profiles()
+            self.assertIn("ServiceNow Lead", profs)
+            self.assertEqual(profs["ServiceNow Lead"]["resume_text"], "10y ServiceNow")
+            self.assertTrue(cfg_prof.delete_career_profile("ServiceNow Lead"))
+            self.assertNotIn("ServiceNow Lead", cfg_prof.list_career_profiles())
+
+            store = ConversationStore(root / "hist.sqlite3")
+            sid = store.start_session("Mock ServiceNow Round")
+            store.save_turn("What is GlideAjax?", "Use getXMLAnswer() for async client-server calls.", source_type="manual")
+            md_sheet = store.export_session_markdown(sid)
+            self.assertIn("# Post-Interview Study Sheet: Mock ServiceNow Round", md_sheet)
+            self.assertIn("What is GlideAjax?", md_sheet)
+
+            hist_dlg = ConversationHistoryDialog(store)
+            hist_dlg._refresh_sessions()
+            self.assertEqual(hist_dlg._theme, "light")
+            self.assertEqual(hist_dlg.lbl_session_count.text(), "1 Session")
+            self.assertIn("#FFFFFF", hist_dlg.detail_view.toHtml().upper())
+            hist_dlg.btn_theme.click()
+            self.assertEqual(hist_dlg._theme, "dark")
+            self.assertIn("#171B26", hist_dlg.detail_view.toHtml().upper())
+            sheet_file = root / "out_study.md"
+            exported = hist_dlg.export_study_sheet(out_path=str(sheet_file))
+            self.assertIn("GlideAjax", exported)
+            self.assertTrue(sheet_file.is_file())
+            hist_dlg.close()
+            store.close()
+
+            settings_dlg = CareerContextDialog(self.config)
+            self.assertEqual(settings_dlg._theme, "light")
+            settings_dlg.btn_theme.click()
+            self.assertEqual(settings_dlg._theme, "dark")
+            settings_dlg.close()
+
+        # 6. Overlay Quick Controls (Concise/Deep, Follow-Up, Font Zoom, Copy, Manual Focus)
+        ov = OverlayWindow(UIConfig(stealth=False))
+        ov.show()
+        self.app.processEvents()
+        toggled: list[bool] = []
+        ov.request_toggle_concise.connect(toggled.append)
+        ov.btn_deep_mode.click()
+        self.assertEqual(toggled, [False])
+        ov.btn_concise_mode.click()
+        self.assertEqual(toggled, [False, True])
+        ov.btn_followup.click()
+        self.assertTrue(ov.consume_followup_mode())
+        self.assertFalse(ov.consume_followup_mode())
+        self.assertEqual(ov.current_theme, "light")
+        self.assertEqual(ov.ui_config.background_color, "#F8FAFC")
+        themes_seen: list[str] = []
+        ov.theme_changed.connect(themes_seen.append)
+        ov.btn_theme.click()
+        self.assertEqual(ov.current_theme, "dark")
+        self.assertEqual(ov.ui_config.background_color, "#0D0F16")
+        self.assertEqual(themes_seen, ["dark"])
+        ov.btn_theme.click()
+        self.assertEqual(ov.current_theme, "light")
+        self.assertEqual(ov.adjust_font_size(2), 16)
+        ov.set_answer_header("Sample Q?", source_type="manual")
+        ov.set_answer("Sample crisp answer.\n```python\nprint(42)\n```")
+        self.assertEqual(ov.copy_latest_answer(), "Sample crisp answer.\n```python\nprint(42)\n```")
+        self.assertTrue(len(ov._turn_cards) >= 1 and ov._turn_cards[0]._code_blocks == ["print(42)"])
+        ov.set_click_through(True)
+        ov.focus_manual_question_input()
+        self.assertFalse(ov._click_through, "Ctrl+Shift+K focus unlock must clear click-through cleanly")
+        ov.close()
+
+        print("  [PASS] Analyze Call gate, auto-failover, Whisper prompt, KB docs, profiles, pills & study export verified.")
 
 
 if __name__ == "__main__":

@@ -129,9 +129,34 @@ class AudioCaptureWorker(threading.Thread):
 
     def pause_capture(self) -> None:
         self._paused.set()
+        self._speaking = False
+        self._silence_start = None
+        self._utterance_start = None
+        self._speech_peak = 0.0
+        self._clean_interviewer_frames = 0
+        self._pre_speech_buffer.clear()
+        self._recent_chunks.clear()
+        self.audio_queue.put(DISCARD_UTTERANCE)
 
     def resume_capture(self) -> None:
         self._paused.clear()
+
+    def flush_current_utterance(self) -> bool:
+        """Immediately emit END_OF_QUESTION if an utterance is currently buffered."""
+        if not self._speaking and self._clean_interviewer_frames == 0:
+            return False
+        self._speaking = False
+        self._silence_start = None
+        self._utterance_start = None
+        self._speech_peak = 0.0
+        self._clean_interviewer_frames = 0
+        self.audio_queue.put(END_OF_QUESTION)
+        if self.on_end_of_question:
+            try:
+                self.on_end_of_question()
+            except Exception:
+                pass
+        return True
 
     def get_recent_speech_audio(self) -> np.ndarray:
         """Return concatenated float32 audio samples of recent speech."""
@@ -196,6 +221,8 @@ class AudioCaptureWorker(threading.Thread):
 
     def _process_frame(self, data: np.ndarray, mic_rms: Optional[float] = None) -> None:
         """Run VAD on a single audio frame and suppress candidate self-voice / mic bleed."""
+        if self._paused.is_set():
+            return
         if data.ndim > 1:
             data = data.mean(axis=1)
         rms = self._compute_rms(data)

@@ -279,7 +279,10 @@ def _sort_block_into_lines(block_items: list[dict[str, Any]]) -> list[str]:
             cur_seg = [current_cluster[0]]
             for b in current_cluster[1:]:
                 gap = b["min_x"] - cur_seg[-1]["max_x"]
-                max_gap = max(35.0, cur_seg[-1]["h"] * 2.2)
+                starts_new_choice = bool(
+                    re.match(r"^(?:[○●□■\u25cb\u25cf\u25a1\u25a0◎]|[\(\[]\s*[\)\]]|[A-Fa-f][\.\)\:]\s|O\s+[A-Z])", b["text"].strip())
+                )
+                max_gap = max(12.0, cur_seg[-1]["h"] * 0.7) if starts_new_choice else max(26.0, cur_seg[-1]["h"] * 1.65)
                 if gap > max_gap:
                     segs.append(cur_seg)
                     cur_seg = [b]
@@ -305,7 +308,10 @@ def _sort_block_into_lines(block_items: list[dict[str, Any]]) -> list[str]:
         cur_seg = [current_cluster[0]]
         for b in current_cluster[1:]:
             gap = b["min_x"] - cur_seg[-1]["max_x"]
-            max_gap = max(35.0, cur_seg[-1]["h"] * 2.2)
+            starts_new_choice = bool(
+                re.match(r"^(?:[○●□■\u25cb\u25cf\u25a1\u25a0◎]|[\(\[]\s*[\)\]]|[A-Fa-f][\.\)\:]\s|O\s+[A-Z])", b["text"].strip())
+            )
+            max_gap = max(12.0, cur_seg[-1]["h"] * 0.7) if starts_new_choice else max(26.0, cur_seg[-1]["h"] * 1.65)
             if gap > max_gap:
                 segs.append(cur_seg)
                 cur_seg = [b]
@@ -411,17 +417,69 @@ def sort_ocr_boxes_topologically(result) -> list[str]:
 
 
 _NON_LATIN_SCRIPT_REGEX = re.compile(r"[\u0900-\u0DFF\u0E00-\u0E7F\u4E00-\u9FFF\u0600-\u06FF\u0400-\u04FF]")
+_ALLOWED_SLASH_PAIRS = frozenset({
+    "tcp/ip", "ci/cd", "i/o", "ai/ml", "r/w", "read/write", "client/server",
+    "master/slave", "input/output", "and/or", "yes/no", "true/false", "on/off",
+    "http/https", "ui/ux", "cpu/gpu", "ram/rom", "html/css", "json/xml", "sql/nosql",
+    "sync/async", "public/private", "local/remote", "parent/child", "source/target",
+    "ipv4/ipv6", "get/set", "push/pull", "push/pop", "high/low", "up/down", "in/out",
+    "km/h", "km/hr", "m/s", "q/a",
+})
 
 
 def _strip_bilingual_translation(text: str) -> str:
-    """Strip secondary non-Latin/Indic translation after '/' without clipping technical slashes (e.g. TCP/IP, CI/CD, read/write, I/O)."""
-    if "/" not in text:
-        return text
-    parts = text.split("/", 1)
-    # Only strip if the trailing text contains non-Latin scripts (Devanagari, CJK, etc.)
-    if _NON_LATIN_SCRIPT_REGEX.search(parts[1]):
-        return parts[0].strip()
-    return text
+    """Strip secondary non-Latin/Indic translation or ASCII Hindi OCR mojibake after '/' without clipping technical slashes."""
+    if not text:
+        return ""
+    s = text.replace("\uff1f", "?").strip()
+    if "/" not in s:
+        return s
+
+    # Always drop trailing translation after a question mark slash (e.g. 'What is X? / afa?' or 'What is X?/a')
+    q_slash = re.match(r"^(.*?\?)\s*/.*$", s)
+    if q_slash:
+        return q_slash.group(1).strip()
+
+    # Protect known technical slash compounds inline while stripping trailing bilingual tail
+    slash_idx = s.rfind("/")
+    # Scan left-to-right for the first bilingual divider '/'
+    for idx, ch in enumerate(s):
+        if ch != "/":
+            continue
+        left = s[:idx]
+        right = s[idx + 1:]
+        left_tok = left.rsplit(None, 1)[-1].lower() if left.strip() else ""
+        right_tok = right.split(None, 1)[0].lower() if right.strip() else ""
+        pair = f"{left_tok}/{right_tok}"
+        if pair in _ALLOWED_SLASH_PAIRS:
+            continue
+        if left_tok.startswith("http") or left_tok.endswith(":") or right_tok.startswith("/"):
+            continue
+
+        r_clean = right.strip()
+        # 1. Empty right side or Unicode non-Latin script -> bilingual divider
+        if not r_clean or _NON_LATIN_SCRIPT_REGEX.search(r_clean):
+            return left.strip()
+        # 2. Space before '/' followed by non-technical Hindi OCR mojibake
+        has_space_before = idx > 0 and s[idx - 1].isspace()
+        if has_space_before:
+            # Keep clean English choices like 'True / False' or short math '1 / 2'
+            if re.fullmatch(r"(?:[A-Z][a-z]{2,14}|[A-Z]{2,8})", r_clean):
+                continue
+            if re.fullmatch(r"[0-9]{1,5}", r_clean) and len(left.strip()) <= 8 and " " not in left.strip():
+                continue
+            return left.strip()
+        # 3. Attached '/' directly to word (RapidOCR style): check for Hindi OCR gibberish
+        if (
+            len(r_clean) <= 2
+            or " " in r_clean
+            or re.search(r"[^A-Za-z0-9]", r_clean)
+            or re.match(r"^\d+[A-Za-z]", r_clean)
+            or (len(left.strip()) >= 4 and not re.fullmatch(r"(?:[A-Z]{2,8}|[A-Z][a-z]{2,14}|[a-z]{3,14})", r_clean))
+        ):
+            return left.strip()
+
+    return s
 
 
 def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], str]:
@@ -440,7 +498,7 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
     # Filter out Budie overlay own UI lines if any slipped through, and strip inline fragments
     filtered_lines: list[str] = []
     for l in raw_lines:
-        line_clean = l
+        line_clean = l.replace("\uff1f", "?")
         for p in BUDIE_OVERLAY_PATTERNS:
             line_clean = re.sub(p, "", line_clean, flags=re.IGNORECASE).strip()
         line_clean = re.sub(r"^[\s\:\-\•\|\_]+", "", line_clean).strip()
@@ -496,6 +554,13 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
     if anchor_idx == -1:
         return "", [], ""
 
+    # Strip trailing bilingual noise on the candidate anchor line early so trailing '? / mojibake' ends with '?'
+    if filtered_lines:
+        filtered_lines = [
+            re.sub(r"(\?)\s*/.*$", r"\1", ln).strip() if ("http" not in ln.lower() and "=" not in ln) else ln
+            for ln in filtered_lines
+        ]
+
     # --- 2. Build the question stem -------------------------------------
     first_line = filtered_lines[anchor_idx]
     cleaned = re.sub(r"^(?:\d+[\.\)\:\-]\s*)?(?:Question|Q\.?)\s*(?:\d+[\:\.\-]?)?\s*", "", first_line, flags=re.IGNORECASE)
@@ -530,10 +595,20 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
 
         # If question stem is established (ends with ?, :, ., or contains ____)
         # and current line looks like the start of the choices list:
+        last_stem_clean = re.sub(r"(\?)\s*/.*$", r"\1", question_parts[-1].replace("\uff1f", "?")).strip() if question_parts else ""
         has_question_stem = len(question_parts) > 0 and (
-            any(w in question_parts[-1] for w in ("____", "?", ":")) or
-            (question_parts[-1].rstrip().endswith(".") and len(" ".join(question_parts)) > 20)
+            any(w in last_stem_clean for w in ("____", "?", ":")) or
+            (last_stem_clean.rstrip().endswith(".") and len(" ".join(question_parts)) > 20)
         )
+        # Skip wrapped secondary-language translation line immediately below '?' when real options follow
+        if has_question_stem and (
+            line.rstrip().endswith("?")
+            or _NON_LATIN_SCRIPT_REGEX.search(line)
+            or re.match(r"^[@©®□口]\s*\S", line)
+        ) and any(_looks_like_option(filtered_lines[k]) for k in range(i + 1, min(len(filtered_lines), i + 5))):
+            i += 1
+            continue
+
         if has_question_stem and len(line) <= 350:
             j = i
             while j < len(filtered_lines):
@@ -581,11 +656,14 @@ def extract_test_question_and_options(raw_text: str) -> tuple[str, list[str], st
             stripped = line.strip()
             clean_opt = CHECKBOX_MARKER_REGEX.sub("", stripped).strip()
             clean_opt = RADIO_MARKER_REGEX.sub("", clean_opt).strip()
-            clean_opt = re.sub(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔Oo0\(\)\[\]\-\*\s\.\:]+(?=[A-Za-z0-9])", "", clean_opt).strip()
+            clean_opt = re.sub(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔\(\)\[\]\-\*\s\.\:@©®°•]+", "", clean_opt).strip()
+            clean_opt = re.sub(r"^[Oo0]+(?:\s+|(?=[A-Z]))", "", clean_opt).strip()
             if not clean_opt:
                 clean_opt = re.sub(r"^[○●□■\u25a0-\u25af\u2610-\u2612☑☐✓✔Oo0\(\)\[\]\-\*\s\.\:]+", "", stripped).strip()
             clean_opt = _strip_bilingual_translation(clean_opt)
-            clean_opt = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", clean_opt)
+            if not re.search(r"[a-z]{14,}", clean_opt):
+                # Preserve intentional spacing when OCR already gave spaces; split camel joins carefully
+                clean_opt = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", clean_opt)
             if clean_opt.lower() in ("true", "false", "yes", "no"):
                 val = clean_opt.upper() if clean_opt.isupper() else clean_opt.capitalize()
                 options.append(f"Option {val}: {val}")
@@ -687,9 +765,11 @@ class ScreenSolverWorker(QThread):
         force_refresh: bool = False,
         target_title: str = "",
         pre_captured_img: Optional[Any] = None,
+        fallback_providers: Optional[list[dict[str, str]]] = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
+        self.fallback_providers = list(fallback_providers or [])
         self.pre_captured_img = pre_captured_img
         self.api_key = (api_key or "").strip()
         # If no custom system prompt is supplied, use the questionnaire-aware prompt.
@@ -831,31 +911,126 @@ class ScreenSolverWorker(QThread):
         img.save(buf, format="JPEG", quality=88)
         return base64.b64encode(buf.getvalue()).decode("utf-8")
 
-    def _ocr_screen(self, img=None) -> str:
-        """Extract text from the captured screen via OCR.
+    def _tesseract_ocr_with_boxes(self, img) -> list:
+        """Run local Tesseract OCR returning RapidOCR-compatible [bbox, line_text] tuples with exact word spacing."""
+        try:
+            tess_cmd = configure_tesseract_path()
+            if not tess_cmd:
+                return []
+            import pytesseract  # type: ignore
+            from PIL import ImageOps
 
-        Primary: rapidocr-onnxruntime (pure Python, topological polygon sorting).
-        Fallback: pytesseract (requires Tesseract-OCR installed on the system).
+            proc = img
+            # Upscale standard/small quiz captures so 12-16px browser fonts retain crisp word boundaries
+            max_side = max(proc.width, proc.height)
+            scale = 1.0
+            if max_side < 1600:
+                scale = min(1.75, 2200.0 / max(1, max_side))
+                proc = proc.resize((int(proc.width * scale), int(proc.height * scale)), Image.LANCZOS)
+            elif max_side > 2200:
+                scale = 2200.0 / max_side
+                proc = proc.resize((int(proc.width * scale), int(proc.height * scale)), Image.LANCZOS)
+
+            gray = proc.convert("L")
+            try:
+                thumb_px = list(gray.resize((32, 32)).tobytes())
+                if sum(thumb_px) / max(1, len(thumb_px)) < 90:
+                    gray = ImageOps.invert(gray)
+            except Exception:
+                pass
+
+            data = pytesseract.image_to_data(gray, output_type=pytesseract.Output.DICT)
+            n = len(data.get("text", []))
+            groups: dict[tuple[int, int, int], list[dict[str, Any]]] = {}
+            for idx in range(n):
+                word = (data["text"][idx] or "").strip()
+                if not word:
+                    continue
+                try:
+                    conf = float(data["conf"][idx])
+                except Exception:
+                    conf = -1.0
+                # Drop very noisy non-punctuation fragments
+                if conf >= 0 and conf < 12 and not re.match(r"^[?.,:;()A-Za-z0-9\-]+$", word):
+                    continue
+                key = (
+                    int(data["block_num"][idx]),
+                    int(data["par_num"][idx]),
+                    int(data["line_num"][idx]),
+                )
+                l = float(data["left"][idx]) / scale
+                t = float(data["top"][idx]) / scale
+                w = float(data["width"][idx]) / scale
+                h = max(10.0, float(data["height"][idx]) / scale)
+                groups.setdefault(key, []).append({
+                    "x0": l, "y0": t, "x1": l + w, "y1": t + h, "h": h, "text": word
+                })
+
+            boxes: list = []
+            for key in sorted(groups.keys()):
+                words = sorted(groups[key], key=lambda item: item["x0"])
+                if not words:
+                    continue
+                segs: list[list[dict[str, Any]]] = [[words[0]]]
+                for wd in words[1:]:
+                    prev = segs[-1][-1]
+                    gap = wd["x0"] - prev["x1"]
+                    # Split horizontal segments if column gap or radio choice separates options
+                    is_choice_marker = wd["text"] in ("○", "●", "□", "■", "O", "(", "[ ]", "□")
+                    max_word_gap = max(18.0, prev["h"] * (1.2 if is_choice_marker else 1.8))
+                    if gap > max_word_gap:
+                        segs.append([wd])
+                    else:
+                        segs[-1].append(wd)
+                for seg in segs:
+                    line_txt = " ".join(x["text"] for x in seg).strip()
+                    if not line_txt:
+                        continue
+                    x0 = min(x["x0"] for x in seg)
+                    y0 = min(x["y0"] for x in seg)
+                    x1 = max(x["x1"] for x in seg)
+                    y1 = max(x["y1"] for x in seg)
+                    poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+                    boxes.append([poly, line_txt, 0.95])
+            return boxes
+        except Exception as exc:
+            logger.debug("Tesseract structured OCR failed: %s", exc)
+            return []
+
+    def _ocr_screen(self, img=None) -> str:
+        """Extract text from the captured screen via OCR with clean word spacing.
+
+        Primary (when installed): pytesseract image_to_data + topological column sorting
+        (preserves 100% of spaces between words on crisp browser quiz UIs).
+        Fallback: rapidocr-onnxruntime at full native resolution.
         """
         if img is None:
             img = self._capture_screen_pil()
-        # Optimize resolution for crisp, high-speed character recognition (cap max side to 1280)
-        max_dim = 1280
-        if max(img.width, img.height) > max_dim:
-            scale = max_dim / max(img.width, img.height)
-            img = img.resize((int(img.width * scale), int(img.height * scale)), Image.BILINEAR)
 
-        # --- Try rapidocr (no system binary needed) ---
+        # 1. Try structured Tesseract OCR first when binary is available (far cleaner word spacing on browser text)
+        tess_boxes = self._tesseract_ocr_with_boxes(img)
+        if tess_boxes:
+            lines = sort_ocr_boxes_topologically(tess_boxes)
+            text = "\n".join(lines).strip()
+            if text:
+                return text
+
+        # 2. Fallback: rapidocr at crisp high resolution (do NOT bilinear-downscale <= 1920px screens!)
+        ocr_img = img
+        max_dim = 1920
+        if max(ocr_img.width, ocr_img.height) > max_dim:
+            scale = max_dim / max(ocr_img.width, ocr_img.height)
+            ocr_img = ocr_img.resize((int(ocr_img.width * scale), int(ocr_img.height * scale)), Image.LANCZOS)
+
         try:
             from rapidocr_onnxruntime import RapidOCR  # type: ignore
             global _RAPIDOCR_ENGINE
             if _RAPIDOCR_ENGINE is None:
                 _RAPIDOCR_ENGINE = RapidOCR()
             import numpy as np
-            arr = np.array(img)
+            arr = np.array(ocr_img)
             result, _ = _RAPIDOCR_ENGINE(arr)
             if result:
-                # Topologically sort text boxes in human top-to-bottom, left-to-right order
                 lines = sort_ocr_boxes_topologically(result)
                 text = "\n".join(lines).strip()
                 if text:
@@ -863,11 +1038,11 @@ class ScreenSolverWorker(QThread):
         except Exception as exc:
             logger.debug("rapidocr failed: %s", exc)
 
-        # --- Fallback: pytesseract (requires Tesseract-OCR binary) ---
+        # 3. Last-resort plain string Tesseract
         try:
             configure_tesseract_path()
             import pytesseract  # type: ignore
-            text = pytesseract.image_to_string(img)
+            text = pytesseract.image_to_string(ocr_img)
             return (text or "").strip()
         except Exception as exc:
             logger.debug("pytesseract OCR failed: %s", exc)
@@ -1645,145 +1820,175 @@ class ScreenSolverWorker(QThread):
             {"role": "system", "content": self.system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        payload = {
+        candidates: list[dict[str, str]] = [
+            {
+                "provider": self.provider,
+                "model": text_model,
+                "base_url": base_url,
+                "api_key": self.api_key,
+            }
+        ]
+        for fb in getattr(self, "fallback_providers", []) or []:
+            fb_p = str(fb.get("provider", "")).lower().strip()
+            if not fb_p or fb_p == self.provider or fb_p == "mock":
+                continue
+            candidates.append({
+                "provider": fb_p,
+                "model": fb.get("model") or text_model,
+                "base_url": fb.get("base_url") or "",
+                "api_key": fb.get("api_key") or "",
+            })
+
+        last_exc: Optional[Exception] = None
+        for idx, cand in enumerate(candidates):
+            p_name = cand["provider"]
+            m_name = cand["model"]
+            b_url = cand["base_url"]
+            k_val = cand["api_key"]
+            if p_name == "mock":
+                continue
+            try:
+                answer = self._dispatch_text_provider(
+                    provider=p_name,
+                    text_model=m_name,
+                    base_url=b_url,
+                    api_key=k_val,
+                    messages=messages,
+                    tokens_to_gen=tokens_to_gen,
+                )
+                if answer:
+                    if idx > 0:
+                        self.status.emit(f"Failover answered via {p_name}")
+                    self._emit_answer(answer)
+                    return
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Text-LLM (%s) failed: %s", p_name, exc)
+
+        logger.warning("Text-LLM solve failed (%s); providing extracted test solution.", last_exc)
+        self._solve_with_extracted_question(q_stem, options, ocr_text)
+
+    def _dispatch_text_provider(
+        self,
+        provider: str,
+        text_model: str,
+        base_url: str,
+        api_key: str,
+        messages: list[dict[str, str]],
+        tokens_to_gen: int,
+    ) -> str:
+        payload: dict[str, Any] = {
             "model": text_model,
             "messages": messages,
             "max_tokens": tokens_to_gen,
             "temperature": 0.1 if self.concise_answer else 0.2,
         }
-
-        try:
-            if self.provider == "openrouter":
-                base = base_url or "https://openrouter.ai/api/v1"
-                url = f"{base.rstrip('/')}/chat/completions"
-                headers = {
-                    "Authorization": f"Bearer {self.api_key}",
-                    "HTTP-Referer": "https://github.com/budie-ai/budie",
-                    "X-Title": "Budie AI Copilot",
-                    "Content-Type": "application/json",
-                }
-                with httpx.Client(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
-                    res = client.post(url, headers=headers, json=payload)
+        if provider == "openrouter":
+            base = base_url or "https://openrouter.ai/api/v1"
+            url = f"{base.rstrip('/')}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "HTTP-Referer": "https://github.com/budie-ai/budie",
+                "X-Title": "Budie AI Copilot",
+                "Content-Type": "application/json",
+            }
+            with httpx.Client(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
+                res = client.post(url, headers=headers, json=payload)
+                if res.status_code == 200:
+                    return res.json()["choices"][0]["message"]["content"]
+                raise RuntimeError(f"OpenRouter returned HTTP {res.status_code}: {res.text[:80]}")
+        elif provider == "opencode":
+            base = base_url or "https://api-inference.huggingface.co/v1"
+            url = f"{base.rstrip('/')}/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            with httpx.Client(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
+                res = client.post(url, headers=headers, json=payload)
+                if res.status_code == 200:
+                    return res.json()["choices"][0]["message"]["content"]
+                raise RuntimeError(f"OpenCode returned HTTP {res.status_code}")
+        elif provider in ("openai", "ornith", "nvidia"):
+            if provider == "nvidia":
+                base = base_url or "https://integrate.api.nvidia.com/v1"
+                label = "NVIDIA"
+                if text_model == "nvidia/nemotron-3-super-120b-a12b":
+                    text_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+                payload["model"] = text_model
+                if "nemotron" in text_model.lower():
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                tokens_to_gen = max(tokens_to_gen, 512)
+            elif provider == "ornith":
+                base = base_url or "https://princess-guacamole-siding.ngrok-free.dev/v1"
+                label = "Ornith"
+            else:
+                base = base_url or "https://api.openai.com/v1"
+                label = "OpenAI"
+            url = f"{base.rstrip('/')}/chat/completions"
+            headers = {
+                "Content-Type": "application/json",
+                "ngrok-skip-browser-warning": "true",
+                "User-Agent": "Budie-AI-Copilot/1.0",
+            }
+            if api_key and api_key.strip() and api_key.strip().lower() != "none":
+                headers["Authorization"] = f"Bearer {api_key.strip()}"
+            payload["max_tokens"] = tokens_to_gen
+            with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
+                res = client.post(url, headers=headers, json=payload)
+                if res.status_code == 200:
+                    data = res.json()
+                    choices = data.get("choices", [])
+                    if choices:
+                        return choices[0].get("message", {}).get("content", "")
+                raise RuntimeError(f"{label} returned HTTP {res.status_code}: {res.text[:80]}")
+        elif provider == "groq":
+            base = "https://api.groq.com/openai/v1/chat/completions"
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            }
+            try:
+                with httpx.Client(timeout=httpx.Timeout(15.0, connect=4.0)) as client:
+                    res = client.post(base, headers=headers, json=payload)
                     if res.status_code == 200:
-                        answer = res.json()["choices"][0]["message"]["content"]
-                        if answer:
-                            self._emit_answer(answer)
-                            return
-                    raise RuntimeError(f"OpenRouter returned HTTP {res.status_code}: {res.text[:80]}")
-            elif self.provider == "opencode":
-                base = base_url or "https://api-inference.huggingface.co/v1"
-                url = f"{base.rstrip('/')}/chat/completions"
-                headers = {
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                }
-                with httpx.Client(timeout=httpx.Timeout(25.0, connect=5.0)) as client:
-                    res = client.post(url, headers=headers, json=payload)
-                    if res.status_code == 200:
-                        answer = res.json()["choices"][0]["message"]["content"]
-                        if answer:
-                            self._emit_answer(answer)
-                            return
-                    raise RuntimeError(f"OpenCode returned HTTP {res.status_code}")
-            elif self.provider in ("openai", "ornith", "nvidia"):
-                if self.provider == "nvidia":
-                    base = base_url or "https://integrate.api.nvidia.com/v1"
-                    label = "NVIDIA"
-                    if text_model == "nvidia/nemotron-3-super-120b-a12b":
-                        text_model = "nvidia/nemotron-3.5-super-vl-120b-a12b"
-                    payload["model"] = text_model
-                    if "nemotron" in text_model.lower():
-                        payload["chat_template_kwargs"] = {"enable_thinking": False}
-                    tokens_to_gen = max(tokens_to_gen, 512)
-                elif self.provider == "ornith":
-                    base = base_url or "https://princess-guacamole-siding.ngrok-free.dev/v1"
-                    label = "Ornith"
-                else:
-                    base = base_url or "https://api.openai.com/v1"
-                    label = "OpenAI"
-                url = f"{base.rstrip('/')}/chat/completions"
-                headers = {
-                    "Content-Type": "application/json",
-                    "ngrok-skip-browser-warning": "true",
-                    "User-Agent": "Budie-AI-Copilot/1.0",
-                }
-                if self.api_key and self.api_key.strip() and self.api_key.strip().lower() != "none":
-                    headers["Authorization"] = f"Bearer {self.api_key.strip()}"
-                payload["max_tokens"] = tokens_to_gen
-                with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
-                    res = client.post(url, headers=headers, json=payload)
-                    if res.status_code == 200:
-                        data = res.json()
-                        choices = data.get("choices", [])
-                        if choices:
-                            answer = choices[0].get("message", {}).get("content", "")
-                            if answer:
-                                self._emit_answer(answer)
-                                return
-                    raise RuntimeError(f"{label} returned HTTP {res.status_code}: {res.text[:80]}")
-            elif self.provider == "groq":
-                base = "https://api.groq.com/openai/v1/chat/completions"
-                headers = {
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                }
-                try:
-                    with httpx.Client(timeout=httpx.Timeout(15.0, connect=4.0)) as client:
-                        res = client.post(base, headers=headers, json=payload)
-                        if res.status_code == 200:
-                            answer = res.json()["choices"][0]["message"]["content"]
-                            if answer:
-                                self._emit_answer(answer)
-                                return
-                except Exception:
-                    pass
-                if Groq is not None and self.api_key:
-                    client = Groq(api_key=self.api_key)
-                    resp = client.chat.completions.create(
-                        model=text_model, messages=messages, max_tokens=tokens_to_gen
-                    )
-                    answer = resp.choices[0].message.content or ""
-                    if answer:
-                        self._emit_answer(answer)
-                        return
-                raise RuntimeError("Groq request failed")
-            elif self.provider == "anthropic":
-                url = "https://api.anthropic.com/v1/messages"
-                headers = {
-                    "x-api-key": self.api_key,
-                    "anthropic-version": "2023-06-01",
-                    "content-type": "application/json",
-                }
-                payload["max_tokens"] = tokens_to_gen
-                with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
-                    res = client.post(url, headers=headers, json=payload)
-                    if res.status_code == 200:
-                        answer = res.json()["content"][0]["text"]
-                        if answer:
-                            self._emit_answer(answer)
-                            return
-                    raise RuntimeError(f"Anthropic returned HTTP {res.status_code}")
-            else:  # ollama
-                base = base_url or "http://localhost:11434"
-                url = f"{base.rstrip('/')}/api/chat"
-                ollama_payload = {
-                    "model": text_model,
-                    "messages": messages,
-                    "stream": False,
-                    "options": {"num_predict": tokens_to_gen, "temperature": 0.1},
-                }
-                with httpx.Client(timeout=httpx.Timeout(25.0, connect=4.0)) as client:
-                    res = client.post(url, json=ollama_payload)
-                    if res.status_code == 200:
-                        answer = res.json().get("message", {}).get("content", "")
-                        if answer:
-                            self._emit_answer(answer)
-                            return
-                    raise RuntimeError(f"Ollama text returned HTTP {res.status_code}")
-        except Exception as exc:
-            logger.warning("Text-LLM solve failed (%s); providing extracted test solution.", exc)
-            self._solve_with_extracted_question(q_stem, options, ocr_text)
-            return
+                        return res.json()["choices"][0]["message"]["content"]
+            except Exception:
+                pass
+            if Groq is not None and api_key:
+                client = Groq(api_key=api_key)
+                resp = client.chat.completions.create(
+                    model=text_model, messages=messages, max_tokens=tokens_to_gen
+                )
+                return resp.choices[0].message.content or ""
+            raise RuntimeError("Groq request failed")
+        elif provider == "anthropic":
+            url = "https://api.anthropic.com/v1/messages"
+            headers = {
+                "x-api-key": api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            payload["max_tokens"] = tokens_to_gen
+            with httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
+                res = client.post(url, headers=headers, json=payload)
+                if res.status_code == 200:
+                    return res.json()["content"][0]["text"]
+                raise RuntimeError(f"Anthropic returned HTTP {res.status_code}")
+        else:  # ollama
+            base = base_url or "http://localhost:11434"
+            url = f"{base.rstrip('/')}/api/chat"
+            ollama_payload = {
+                "model": text_model,
+                "messages": messages,
+                "stream": False,
+                "options": {"num_predict": tokens_to_gen, "temperature": 0.1},
+            }
+            with httpx.Client(timeout=httpx.Timeout(25.0, connect=4.0)) as client:
+                res = client.post(url, json=ollama_payload)
+                if res.status_code == 200:
+                    return res.json().get("message", {}).get("content", "")
+                raise RuntimeError(f"Ollama text returned HTTP {res.status_code}")
 
     def _user_prompt(self, is_multi_select: Optional[bool] = None) -> str:
         """Build the user prompt based on solver_mode, concise flag, and multi-select directive."""

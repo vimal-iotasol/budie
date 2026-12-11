@@ -246,3 +246,39 @@ class ConversationStore:
             conn.execute("DELETE FROM turns WHERE session_id = ?", (int(session_id),))
             conn.execute("DELETE FROM sessions WHERE id = ?", (int(session_id),))
             conn.commit()
+
+    def export_session_markdown(self, session_id: Optional[int] = None) -> str:
+        """Build a clean post-interview Markdown study sheet from a stored session."""
+        sid = session_id if session_id is not None else self.active_session_id
+        if sid is None:
+            return ""
+        with self._lock:
+            conn = self._get_conn()
+            sess = conn.execute(
+                "SELECT title, started_at, updated_at FROM sessions WHERE id = ?",
+                (int(sid),),
+            ).fetchone()
+        turns = self.get_session_turns(session_id=sid, limit=500)
+        if not turns:
+            return ""
+
+        title = str(sess["title"]) if sess else f"Interview Session #{sid}"
+        started = str(sess["started_at"]) if sess else turns[0].created_at
+        lines = [
+            f"# Post-Interview Study Sheet: {title}",
+            f"- **Date:** {started}",
+            f"- **Questions Reviewed:** {len(turns)}",
+            "",
+            "## Key Questions Practiced",
+        ]
+        for idx, t in enumerate(turns, start=1):
+            lines.append(f"- [ ] #{idx}. {t.question}")
+
+        lines.extend(["", "## Detailed Q&A Notes", ""])
+        for idx, t in enumerate(turns, start=1):
+            badge = "Manual" if t.source_type == "manual" else ("Call" if t.source_type == "call" else "Screen/Test")
+            lines.append(f"### #{idx} [{badge} · {t.created_at}] {t.question}")
+            lines.append("")
+            lines.append(t.answer)
+            lines.append("")
+        return "\n".join(lines).strip() + "\n"

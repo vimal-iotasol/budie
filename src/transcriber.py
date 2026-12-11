@@ -68,6 +68,57 @@ _DEFAULT_DOMAIN_PROMPT = (
 )
 
 
+def build_dynamic_domain_prompt(
+    resume_text: str = "",
+    job_description: str = "",
+    extra_terms: Optional[list[str]] = None,
+) -> str:
+    """Enrich Whisper's vocabulary prompt with key technical/domain terms from resume & JD."""
+    combined = f"{resume_text}\n{job_description}".strip()
+    seen = {t.lower() for t in re.findall(r"[A-Za-z0-9_+#.-]+", _DEFAULT_DOMAIN_PROMPT)}
+    extracted: list[str] = []
+
+    def _add_term(term: str) -> None:
+        clean = term.strip(".,;:()[]{}\"'")
+        if len(clean) < 2 or len(clean) > 36:
+            return
+        low = clean.lower()
+        if low in seen or low in {"the", "and", "for", "with", "from", "that", "this", "have", "your", "experience"}:
+            return
+        seen.add(low)
+        extracted.append(clean)
+
+    for t in extra_terms or []:
+        _add_term(str(t))
+
+    # Prioritize CamelCase, snake_case, UPPERCASE acronyms, and capitalized proper/product names
+    if combined:
+        for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9_+#./-]{1,32}\b", combined):
+            has_upper = any(c.isupper() for c in tok[1:]) or tok.isupper()
+            has_tech_sym = any(c in tok for c in ("_", "+", "#", "."))
+            if has_upper or has_tech_sym:
+                _add_term(tok)
+            if len(extracted) >= 35:
+                break
+
+    if not extracted:
+        return _DEFAULT_DOMAIN_PROMPT
+    tail = ", ".join(extracted[:35])
+    return f"{_DEFAULT_DOMAIN_PROMPT} Key context terms: {tail}."[:720]
+
+
+def _detect_whisper_compute_targets() -> list[tuple[str, str]]:
+    """Return ordered (device, compute_type) targets, preferring CUDA float16 when available."""
+    try:
+        import ctranslate2  # type: ignore
+
+        if getattr(ctranslate2, "get_cuda_device_count", lambda: 0)() > 0:
+            return [("cuda", "float16"), ("cpu", "int8")]
+    except Exception:
+        pass
+    return [("cpu", "int8")]
+
+
 def preprocess_call_audio(float_audio: np.ndarray, sample_rate: int = 16000) -> np.ndarray:
     """Clean DC offset, attenuate <85Hz rumble, and normalize quiet call speech for Whisper."""
     if float_audio is None or float_audio.size == 0:
@@ -117,28 +168,31 @@ def get_shared_whisper_model(model_name: str = "base"):
                 return _SHARED_WHISPER_INSTANCES[cand]
 
         cpu_threads = min(4, os.cpu_count() or 4)
+        compute_targets = _detect_whisper_compute_targets()
         for cand in candidates:
-            # Prefer verified local snapshots first so incomplete/offline models never hang
-            for local_only in (True, False):
-                try:
-                    inst = WhisperModel(
-                        cand,
-                        device="cpu",
-                        compute_type="int8",
-                        cpu_threads=cpu_threads,
-                        local_files_only=local_only,
-                    )
-                    _SHARED_WHISPER_INSTANCES[req] = inst
-                    _SHARED_WHISPER_INSTANCES[cand] = inst
-                    logger.info(
-                        "Cached Faster-Whisper model '%s' (requested '%s', threads=%d, local_only=%s).",
-                        cand, req, cpu_threads, local_only,
-                    )
-                    return inst
-                except Exception as exc:
-                    if not local_only:
-                        logger.debug("Could not load Whisper '%s': %s", cand, exc)
-                    continue
+            for dev, ctype in compute_targets:
+                # Prefer verified local snapshots first so incomplete/offline models never hang
+                for local_only in (True, False):
+                    try:
+                        kwargs = {
+                            "device": dev,
+                            "compute_type": ctype,
+                            "local_files_only": local_only,
+                        }
+                        if dev == "cpu":
+                            kwargs["cpu_threads"] = cpu_threads
+                        inst = WhisperModel(cand, **kwargs)
+                        _SHARED_WHISPER_INSTANCES[req] = inst
+                        _SHARED_WHISPER_INSTANCES[cand] = inst
+                        logger.info(
+                            "Cached Faster-Whisper model '%s' (requested '%s', device=%s/%s, local_only=%s).",
+                            cand, req, dev, ctype, local_only,
+                        )
+                        return inst
+                    except Exception as exc:
+                        if not local_only:
+                            logger.debug("Could not load Whisper '%s' on %s/%s: %s", cand, dev, ctype, exc)
+                        continue
         return None
 
 
@@ -185,6 +239,7 @@ class TranscriberWorker(QThread):
         whisper_model: str = "base",
         endpointing: int = 500,
         sample_rate: int = 16000,
+        domain_prompt: str = "",
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -195,8 +250,12 @@ class TranscriberWorker(QThread):
         self.whisper_model = whisper_model or "base"
         self.endpointing = endpointing
         self.sample_rate = sample_rate
+        self.domain_prompt = (domain_prompt or "").strip() or _DEFAULT_DOMAIN_PROMPT
         self._stop_event = threading.Event()
         self._current_partial = ""
+
+    def set_domain_prompt(self, prompt: str) -> None:
+        self.domain_prompt = (prompt or "").strip() or _DEFAULT_DOMAIN_PROMPT
 
     # ------------------------------------------------------------------ API
     def stop(self) -> None:
@@ -382,7 +441,7 @@ class TranscriberWorker(QThread):
             temperature=0.0,
             best_of=beam,
             condition_on_previous_text=False,
-            initial_prompt=_DEFAULT_DOMAIN_PROMPT,
+            initial_prompt=self.domain_prompt,
             without_timestamps=True,
             compression_ratio_threshold=2.4,
             no_speech_threshold=0.55,

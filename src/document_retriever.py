@@ -59,6 +59,58 @@ _BEHAVIORAL_GENERIC_NOUNS = frozenset({
     "communication", "decision", "decisions", "mistake", "failure",
 })
 
+_SUPPORTED_DOC_EXTS = (".md", ".txt", ".pdf", ".docx")
+
+_TECHNICAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "br": ("business", "rule"),
+    "si": ("script", "include"),
+    "cs": ("client", "script"),
+    "atf": ("automated", "test", "framework"),
+    "itsm": ("incident", "problem", "change"),
+    "itom": ("discovery", "mapping"),
+    "acl": ("access", "control"),
+    "cmdb": ("configuration", "management"),
+    "sla": ("service", "level", "agreement"),
+    "mid": ("mid", "server"),
+    "gr": ("gliderecord",),
+    "gs": ("glidesystem",),
+    "sso": ("single", "sign"),
+}
+
+
+def _extract_document_text(path: Path) -> str:
+    """Read text content cleanly from .md, .txt, .pdf, or .docx files."""
+    ext = path.suffix.lower()
+    if ext in (".md", ".txt"):
+        return path.read_bytes().decode("utf-8", errors="replace")
+    if ext == ".pdf":
+        try:
+            from pypdf import PdfReader  # type: ignore
+
+            reader = PdfReader(str(path))
+            pages = [(p.extract_text() or "").strip() for p in reader.pages]
+            return "\n\n".join(p for p in pages if p)
+        except Exception as exc:
+            logger.warning("Failed to parse PDF %s: %s", path, exc)
+            return ""
+    if ext == ".docx":
+        try:
+            import docx  # type: ignore
+
+            doc = docx.Document(str(path))
+            parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+            for tbl in doc.tables:
+                for row in tbl.rows:
+                    cells = [c.text.strip() for c in row.cells if c.text and c.text.strip()]
+                    if cells:
+                        parts.append(" | ".join(cells))
+            return "\n\n".join(parts)
+        except Exception as exc:
+            logger.warning("Failed to parse DOCX %s: %s", path, exc)
+            return ""
+    return ""
+
+
 def _unescape_md(text: str) -> str:
     return (
         text.replace(r"\(", "(")
@@ -244,17 +296,17 @@ def index_documents(
     index_path: Path | str,
     progress_callback: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[int, int]:
-    """Incrementally index Markdown files using high-speed batch SQLite transactions."""
+    """Incrementally index Markdown/TXT/PDF/DOCX files using batch SQLite transactions."""
     docs_root = Path(docs_dir).expanduser().resolve()
     database_path = Path(index_path).expanduser().resolve()
     if not docs_root.is_dir():
-        raise FileNotFoundError(f"Markdown directory not found: {docs_root}")
+        raise FileNotFoundError(f"Documents directory not found: {docs_root}")
 
     database_path.parent.mkdir(parents=True, exist_ok=True)
     files: list[Path] = []
     for root_dir, _, filenames in os.walk(docs_root):
         for fname in filenames:
-            if fname.lower().endswith(".md"):
+            if fname.lower().endswith(_SUPPORTED_DOC_EXTS):
                 files.append(Path(root_dir) / fname)
     files.sort()
 
@@ -285,7 +337,9 @@ def index_documents(
                     continue
 
                 changed = True
-                raw_text = content_bytes.decode("utf-8", errors="replace")
+                raw_text = _extract_document_text(path)
+                if not raw_text.strip():
+                    continue
                 title, clean_body = extract_title_and_clean_body(raw_text, source=source)
 
                 if source in existing_digests:
@@ -352,7 +406,7 @@ class DocumentRetriever:
         self.top_k = max(1, min(int(top_k), 10))
         self.max_context_chars = max(1000, min(int(max_context_chars), 24000))
 
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
         self._conn_mtime: Optional[float] = None
         self._query_cache: "OrderedDict[str, list[DocHit]]" = OrderedDict()
@@ -371,6 +425,49 @@ class DocumentRetriever:
                     pass
                 self._conn = None
                 self._conn_mtime = None
+
+    def add_document_file(self, file_path: Path | str) -> int:
+        """Index a single .md/.txt/.pdf/.docx file into the live knowledge SQLite index."""
+        path = Path(file_path).expanduser().resolve()
+        if not path.is_file() or not path.name.lower().endswith(_SUPPORTED_DOC_EXTS):
+            return 0
+        raw_text = _extract_document_text(path)
+        if not raw_text.strip():
+            return 0
+
+        source = f"custom/{path.name}"
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        title, clean_body = extract_title_and_clean_body(raw_text, source=source)
+        passages = chunk_markdown(clean_body)
+        if not passages:
+            return 0
+
+        self.index_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self.close()
+            connection = sqlite3.connect(self.index_path, timeout=30.0)
+            try:
+                _create_schema(connection)
+                _delete_source(connection, source)
+                for passage in passages:
+                    cursor = connection.execute(
+                        "INSERT INTO passages(source, content) VALUES (?, ?)",
+                        (source, passage),
+                    )
+                    connection.execute(
+                        "INSERT INTO passages_fts(rowid, source, title, content) VALUES (?, ?, ?, ?)",
+                        (cursor.lastrowid, source, title, passage),
+                    )
+                connection.execute(
+                    "INSERT OR REPLACE INTO documents(source, digest) VALUES (?, ?)",
+                    (source, digest),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            self._query_cache.clear()
+            self._filename_cache = None
+        return len(passages)
 
     def _get_connection(self) -> Optional[sqlite3.Connection]:
         """Return a persistent read-only SQLite connection tuned for <5ms lookups."""
@@ -474,6 +571,20 @@ class DocumentRetriever:
                 break
         return keywords
 
+    @staticmethod
+    def _expand_keywords_with_synonyms(keywords: list[str]) -> list[str]:
+        """Expand technical acronyms (e.g. BR, SI, ATF, ACL) for higher OR-stage recall."""
+        expanded = list(keywords)
+        seen = {k.lower() for k in expanded}
+        for tok in keywords:
+            for syn in _TECHNICAL_SYNONYMS.get(tok.lower(), ()):
+                if syn not in seen:
+                    seen.add(syn)
+                    expanded.append(syn)
+                if len(expanded) >= 18:
+                    return expanded
+        return expanded
+
     def _fallback_disk_search(self, keywords: list[str]) -> list[DocHit]:
         """Fast filename/path scan fallback if SQLite FTS5 index is still being built."""
         if not self.docs_dir or not self.docs_dir.is_dir() or not keywords:
@@ -544,8 +655,8 @@ class DocumentRetriever:
             return self._fallback_disk_search(keywords)
 
         # Build fast 2-stage FTS5 query:
-        # 1) High-precision intersection / phrase pair query (instant ~2ms)
-        # 2) Weighted OR fallback if intersection yielded fewer than top_k hits
+        # 1) High-precision intersection / phrase pair query on core terms
+        # 2) Weighted OR fallback including acronym/synonym expansions
         match_queries: list[str] = []
         quoted = [f'"{k}"' for k in keywords]
         if len(quoted) >= 2 and len(quoted) <= 4:
@@ -554,7 +665,8 @@ class DocumentRetriever:
             # Consecutive pairs capture multi-word ServiceNow concepts cleanly
             pairs = [f"({quoted[i]} AND {quoted[i + 1]})" for i in range(len(quoted) - 1)]
             match_queries.append(" OR ".join(pairs[:4]))
-        match_queries.append(" OR ".join(quoted))
+        expanded = self._expand_keywords_with_synonyms(keywords)
+        match_queries.append(" OR ".join(f'"{k}"' for k in expanded))
 
         rows: list[tuple[str, str, str, float]] = []
         seen_row_sources: set[str] = set()
@@ -599,8 +711,8 @@ class DocumentRetriever:
         if not rows:
             return []
 
-        # Re-rank hits using filename/title keyword overlap + BM25 score
-        kw_low = [k.lower() for k in keywords]
+        # Re-rank hits using filename/title keyword overlap + BM25 score (including expanded synonyms)
+        kw_low = [k.lower() for k in expanded]
         ranked_hits: list[tuple[float, DocHit]] = []
         for source, title, content, bm25_rank in rows:
             raw_title = title.split(" | ")[0].strip() if title else Path(source).stem

@@ -40,13 +40,14 @@ WORKSPACE_ROOT = _resolve_workspace_root()
 
 @dataclass
 class UIConfig:
-    opacity: float = 0.88
+    opacity: float = 0.94
     width: int = 580
     height: int = 680
-    background_color: str = "#121212"
-    text_color: str = "#E0E0E0"
+    theme: str = "light"
+    background_color: str = "#F8FAFC"
+    text_color: str = "#0F172A"
     accent_color: str = "#4F46E5"
-    font_size: int = 13
+    font_size: int = 14
     always_on_top: bool = True
     click_through: bool = False
     stealth: bool = True
@@ -63,6 +64,7 @@ class HotkeyConfig:
     toggle_visibility: str = "<ctrl>+<shift>+h"
     toggle_click_through: str = "<ctrl>+<shift>+x"
     open_settings: str = "<ctrl>+<shift>+p"
+    focus_manual: str = "<ctrl>+<shift>+k"
 
 
 @dataclass
@@ -276,6 +278,58 @@ class AppConfig:
             return not self.has_openrouter_key
         return True
 
+    def get_fallback_providers(self) -> List[Dict[str, str]]:
+        """Return ordered list of configured backup providers for automatic live failover."""
+        primary = self.active_provider
+        candidates: List[Dict[str, str]] = []
+        ordered_specs = [
+            (
+                "groq",
+                self.has_groq_key,
+                self.groq_api_key,
+                "https://api.groq.com/openai/v1",
+                "llama-3.3-70b-versatile",
+            ),
+            (
+                "openrouter",
+                self.has_openrouter_key,
+                self.openrouter_api_key,
+                "https://openrouter.ai/api/v1",
+                "meta-llama/llama-3.3-70b-instruct:free",
+            ),
+            (
+                "nvidia",
+                self.has_nvidia_key,
+                self.nvidia_api_key,
+                "https://integrate.api.nvidia.com/v1",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ),
+            (
+                "openai",
+                self.has_openai_key,
+                self.openai_api_key,
+                "https://api.openai.com/v1",
+                "gpt-4o-mini",
+            ),
+            (
+                "anthropic",
+                self.has_anthropic_key,
+                self.anthropic_api_key,
+                "https://api.anthropic.com",
+                "claude-3-5-haiku-latest",
+            ),
+        ]
+        for prov, is_configured, key, url, default_model in ordered_specs:
+            if prov == primary or not is_configured:
+                continue
+            candidates.append({
+                "provider": prov,
+                "api_key": key.strip(),
+                "base_url": url,
+                "model": default_model,
+            })
+        return candidates
+
     def update_career_context(
         self,
         resume_text: str = "",
@@ -302,6 +356,66 @@ class AppConfig:
                 logger.info("Career context saved to disk successfully.")
             except Exception as e:
                 logger.error(f"Failed to persist career context: {e}")
+
+    # ----------------------------------------------------------- career profiles
+    def _profiles_path(self) -> Path:
+        base = self.root_dir or WORKSPACE_ROOT
+        return base / "context" / "profiles.json"
+
+    def list_career_profiles(self) -> Dict[str, Dict[str, str]]:
+        """Load saved named resume/job-description profiles from disk."""
+        path = self._profiles_path()
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return {
+                    str(k): {
+                        "resume_text": str(v.get("resume_text", "")),
+                        "job_description_text": str(v.get("job_description_text", "")),
+                    }
+                    for k, v in data.items()
+                    if isinstance(v, dict)
+                }
+        except Exception as exc:
+            logger.warning("Failed to read career profiles: %s", exc)
+        return {}
+
+    def save_career_profile(self, name: str, resume_text: str = "", job_text: str = "") -> bool:
+        """Save or update a named resume/job-description preset cleanly on disk."""
+        clean = (name or "").strip()
+        if not clean:
+            return False
+        profiles = self.list_career_profiles()
+        profiles[clean] = {
+            "resume_text": (resume_text or self.resume_text).strip(),
+            "job_description_text": (job_text or self.job_description_text).strip(),
+        }
+        path = self._profiles_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(profiles, indent=2, ensure_ascii=False), encoding="utf-8")
+            return True
+        except Exception as exc:
+            logger.warning("Failed to save career profile '%s': %s", clean, exc)
+            return False
+
+    def delete_career_profile(self, name: str) -> bool:
+        """Delete a named career profile from disk."""
+        clean = (name or "").strip()
+        profiles = self.list_career_profiles()
+        if clean not in profiles:
+            return False
+        del profiles[clean]
+        path = self._profiles_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(profiles, indent=2, ensure_ascii=False), encoding="utf-8")
+            return True
+        except Exception as exc:
+            logger.warning("Failed to delete career profile '%s': %s", clean, exc)
+            return False
 
     def update_llm_provider(
         self,
@@ -685,14 +799,20 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
     auto_click_answer = bool(cfg_data.get("auto_click_answer", False))
     concise_answer = bool(cfg_data.get("concise_answer", False))
 
+    theme_val = str(ui_data.get("theme", "light")).lower().strip()
+    if theme_val not in ("light", "dark"):
+        theme_val = "light"
+    default_bg = "#F8FAFC" if theme_val == "light" else "#0D0F16"
+    default_fg = "#0F172A" if theme_val == "light" else "#F1F5F9"
     ui_cfg = UIConfig(
-        opacity=float(ui_data.get("opacity", 0.88)),
+        opacity=float(ui_data.get("opacity", 0.94)),
         width=int(ui_data.get("width", 580)),
         height=int(ui_data.get("height", 680)),
-        background_color=str(ui_data.get("background_color", "#121212")),
-        text_color=str(ui_data.get("text_color", "#E0E0E0")),
+        theme=theme_val,
+        background_color=str(ui_data.get("background_color", default_bg)),
+        text_color=str(ui_data.get("text_color", default_fg)),
         accent_color=str(ui_data.get("accent_color", "#4F46E5")),
-        font_size=int(ui_data.get("font_size", 13)),
+        font_size=int(ui_data.get("font_size", 14)),
         always_on_top=bool(ui_data.get("always_on_top", True)),
         click_through=bool(ui_data.get("click_through", False)),
         stealth=bool(ui_data.get("stealth", True)),

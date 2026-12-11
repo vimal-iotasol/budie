@@ -74,13 +74,12 @@ if not exist "%VENV_PYTHON%" (
     set "VENV_PYTHONW=%PYTHON%"
 )
 
-REM 3. Install requirements
-echo [*] Installing Budie dependencies (PyQt6, speech recognition, audio capture)...
-"%VENV_PYTHON%" -m pip install --upgrade pip --quiet
-"%VENV_PYTHON%" -m pip install -r "%~dp0requirements.txt" --quiet
-
+REM 3. Run cross-platform compatibility scan & install dependencies + initial config
+echo [*] Running Budie Compatibility & Dependency Installer...
+"%PYTHON%" "%~dp0setup_budie.py" --install --with-tesseract
 if errorlevel 1 (
-    echo [!] Some dependencies failed to install. Retrying in verbose mode...
+    echo [!] Retrying pip install directly in .venv...
+    "%VENV_PYTHON%" -m pip install --upgrade pip
     "%VENV_PYTHON%" -m pip install -r "%~dp0requirements.txt"
 )
 
