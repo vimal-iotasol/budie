@@ -32,6 +32,7 @@ try:
     from .conversation_store import ConversationStore
     from .intelligent_agent import IntelligentAssessmentAgent
     from .llm_engine import ConversationHistory, LLMWorker
+    from .mock_interview import MockInterviewDialog
     from .screen_solver import ScreenSolverWorker
     from .transcriber import TranscriberWorker, build_dynamic_domain_prompt
     from .ui_overlay import CareerContextDialog, ConversationHistoryDialog, OverlayWindow
@@ -42,6 +43,7 @@ except ImportError:
     from src.conversation_store import ConversationStore
     from src.intelligent_agent import IntelligentAssessmentAgent
     from src.llm_engine import ConversationHistory, LLMWorker
+    from src.mock_interview import MockInterviewDialog
     from src.screen_solver import ScreenSolverWorker
     from src.transcriber import TranscriberWorker, build_dynamic_domain_prompt
     from src.ui_overlay import CareerContextDialog, ConversationHistoryDialog, OverlayWindow
@@ -66,6 +68,7 @@ class HotkeyBridge(QObject):
     toggle_click_through = pyqtSignal()
     open_settings = pyqtSignal()
     focus_manual = pyqtSignal()
+    mock_interview = pyqtSignal()
 
 
 class Application:
@@ -87,6 +90,7 @@ class Application:
         self.conversation_store.start_session()
         self._last_saved_turn: tuple[str, str] = ("", "")
         self._history_dialog = None
+        self._mock_dialog = None
 
         # Local ServiceNowDocs knowledge retrieval (enabled for ALL providers + instant call lookup)
         self.document_retriever = None
@@ -179,6 +183,7 @@ class Application:
         self.overlay.set_concise_mode(bool(getattr(self.config, "concise_answer", True)))
         self.overlay.request_context_dialog.connect(self._open_context_dialog)
         self.overlay.request_history_dialog.connect(self._open_history_dialog)
+        self.overlay.request_mock_interview.connect(self._open_mock_interview_dialog)
         self.overlay.request_analyze_media.connect(self._analyze_media)
         self.overlay.request_screen_solve.connect(self._screen_solve)
         self.overlay.request_manual_question.connect(self._on_manual_question)
@@ -205,6 +210,12 @@ class Application:
                 hist.apply_theme(clean)
             except RuntimeError:
                 self._history_dialog = None
+        mock = getattr(self, "_mock_dialog", None)
+        if mock is not None and getattr(mock, "_theme", None) != clean:
+            try:
+                mock.apply_theme(clean)
+            except RuntimeError:
+                self._mock_dialog = None
 
     def _on_concise_mode_toggled(self, concise: bool) -> None:
         self.config.concise_answer = bool(concise)
@@ -459,6 +470,10 @@ class Application:
             mapping[hk.focus_manual] = lambda: self.hotkey_bridge.focus_manual.emit()
         else:
             mapping["<ctrl>+<shift>+k"] = lambda: self.hotkey_bridge.focus_manual.emit()
+        if hasattr(hk, "mock_interview") and hk.mock_interview:
+            mapping[hk.mock_interview] = lambda: self.hotkey_bridge.mock_interview.emit()
+        else:
+            mapping["<ctrl>+<shift>+i"] = lambda: self.hotkey_bridge.mock_interview.emit()
 
         try:
             self._hotkey_listener = keyboard.GlobalHotKeys(mapping)
@@ -475,6 +490,7 @@ class Application:
         self.hotkey_bridge.toggle_click_through.connect(self.overlay.toggle_click_through)
         self.hotkey_bridge.open_settings.connect(self._open_context_dialog)
         self.hotkey_bridge.focus_manual.connect(self.overlay.focus_manual_question_input)
+        self.hotkey_bridge.mock_interview.connect(self._open_mock_interview_dialog)
         logger.info("Global hotkeys registered")
 
     def _force_answer(self) -> None:
@@ -750,6 +766,28 @@ class Application:
             self.history.add(getattr(t, "question", ""), getattr(t, "answer", ""))
         self.overlay.set_status(f"Loaded {len(turns)} saved Q&A turns", "#22c55e")
 
+    def _open_mock_interview_dialog(self) -> None:
+        """Open the AI mock-interview practice workspace (non-modal, not always-on-top)."""
+        if getattr(self, "_mock_dialog", None) is not None and self._mock_dialog.isVisible():
+            self._mock_dialog.raise_()
+            self._mock_dialog.activateWindow()
+            return
+        theme = getattr(self.overlay, "current_theme", getattr(self.config.ui, "theme", "light"))
+        # parent=None keeps it a fully independent top-level window with native
+        # resize borders and minimize/maximize buttons (see _open_context_dialog).
+        dialog = MockInterviewDialog(
+            self.config,
+            store=self.conversation_store,
+            parent=None,
+            theme=theme,
+        )
+        dialog.theme_changed.connect(self._on_theme_changed)
+        dialog.finished.connect(lambda _res=0: setattr(self, "_mock_dialog", None))
+        self._mock_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
     def _toggle_visibility(self) -> None:
         if self.overlay.isVisible():
             self.overlay.hide()
@@ -994,6 +1032,14 @@ class Application:
             self._analyze_call_timer.stop()
         if self._analyze_test_timer is not None:
             self._analyze_test_timer.stop()
+        # Close the mock interview dialog (stops its LLM/transcription workers).
+        mock = getattr(self, "_mock_dialog", None)
+        if mock is not None:
+            try:
+                mock.close()
+            except Exception:
+                pass
+            self._mock_dialog = None
         if self.audio_worker is not None:
             self.audio_worker.stop()
             self.audio_worker.join(2.0)

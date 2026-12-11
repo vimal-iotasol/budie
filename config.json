@@ -1,6 +1,6 @@
 {
   "ui": {
-    "opacity": 0.94,
+    "opacity": 0.5,
     "width": 580,
     "height": 680,
     "theme": "light",
@@ -52,10 +52,11 @@
     "docs_dir": "ServiceNowDocs/markdown",
     "index_path": "data/servicenow_docs.sqlite3",
     "top_k": 3,
-    "max_context_chars": 3600
+    "max_context_chars": 3600,
+    "active_stream": ""
   },
-  "target_window": "MyGov Quiz is an online platform that offers quizzes - Google Chrome",
-  "solver_mode": "auto",
+  "target_window": "Budie \u00b7 AI Mock Interview",
+  "solver_mode": "brief",
   "auto_click_answer": false,
   "concise_answer": true
 }

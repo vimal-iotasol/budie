@@ -65,6 +65,7 @@ class HotkeyConfig:
     toggle_click_through: str = "<ctrl>+<shift>+x"
     open_settings: str = "<ctrl>+<shift>+p"
     focus_manual: str = "<ctrl>+<shift>+k"
+    mock_interview: str = "<ctrl>+<shift>+i"
 
 
 @dataclass
@@ -896,6 +897,7 @@ def load_config(root_dir: Optional[Path] = None) -> AppConfig:
         toggle_visibility=str(hotkeys_data.get("toggle_visibility", "<ctrl>+<shift>+h")),
         toggle_click_through=str(hotkeys_data.get("toggle_click_through", "<ctrl>+<shift>+x")),
         open_settings=str(hotkeys_data.get("open_settings", "<ctrl>+<shift>+p")),
+        mock_interview=str(hotkeys_data.get("mock_interview", "<ctrl>+<shift>+i")),
     )
 
     audio_cfg = AudioConfig(

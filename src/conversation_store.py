@@ -106,6 +106,23 @@ class ConversationStore:
             return self.active_session_id
         return self.start_session()
 
+    def create_session(self, title: str = "") -> int:
+        """Create a new session row without making it the active session.
+
+        Used by features (e.g. the AI mock interview) that persist their own
+        titled session while leaving the live call/test session untouched.
+        """
+        now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        clean_title = (title or f"Session {now}").strip()
+        with self._lock:
+            conn = self._get_conn()
+            cur = conn.execute(
+                "INSERT INTO sessions(title, started_at, updated_at) VALUES (?, ?, ?)",
+                (clean_title, now, now),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+
     def save_turn(
         self,
         question: str,
@@ -276,7 +293,7 @@ class ConversationStore:
 
         lines.extend(["", "## Detailed Q&A Notes", ""])
         for idx, t in enumerate(turns, start=1):
-            badge = "Manual" if t.source_type == "manual" else ("Call" if t.source_type == "call" else "Screen/Test")
+            badge = "Manual" if t.source_type == "manual" else ("Call" if t.source_type == "call" else ("Mock Interview" if t.source_type == "mock" else "Screen/Test"))
             lines.append(f"### #{idx} [{badge} · {t.created_at}] {t.question}")
             lines.append("")
             lines.append(t.answer)

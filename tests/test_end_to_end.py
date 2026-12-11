@@ -2577,6 +2577,127 @@ Option B: Steam power / भाप शक्ति
         print("  [PASS] Opacity slider previews live, clamps 0.30-1.00, persists, and reverts on cancel.")
 
 
+    def test_34_mock_interview(self):
+        """Verify the AI mock interview: prompts, parsing, dialog flow, voice insert, persistence, wiring."""
+        print("\n[Test 34] Testing AI Mock Interview...")
+        import tempfile
+
+        from src.mock_interview import (
+            MockInterviewDialog,
+            build_question_prompt,
+            build_evaluation_prompt,
+            build_report_prompt,
+            parse_question_list,
+            parse_evaluation,
+            default_questions,
+        )
+        from src.conversation_store import ConversationStore
+
+        tmp = Path(tempfile.mkdtemp())
+
+        # 1. Prompt builders return (system, user) prompts grounded in role/area/JD
+        sys_q, usr_q = build_question_prompt("ServiceNow", "Senior Dev", "JD text", 5, "Senior", "resume text")
+        self.assertIn("JSON array", sys_q)
+        self.assertIn("ServiceNow", usr_q)
+        self.assertIn("Senior Dev", usr_q)
+        self.assertIn("5", usr_q)
+
+        _sys_e, usr_e = build_evaluation_prompt("Tell me about yourself?", "A short answer.", "Senior Dev", "resume")
+        self.assertIn("STAR", usr_e)
+        self.assertIn("score", usr_e.lower())
+
+        sys_r, usr_r = build_report_prompt([{"question": "q", "answer": "a", "score": 80}], "Senior Dev")
+        self.assertIn("Markdown", sys_r)
+        self.assertIn("Overall Assessment", usr_r)
+
+        # 2. Question & evaluation parsing (JSON first, tolerant fallbacks, score normalisation)
+        self.assertEqual(
+            parse_question_list('["Q1 something", "Q2 something else"]', 5),
+            ["Q1 something", "Q2 something else"],
+        )
+        self.assertEqual(
+            len(parse_question_list("1. First question here\n2. Second question here", 5)),
+            2,
+        )
+        self.assertEqual(
+            parse_evaluation('{"score": 8, "strengths": "clear", "improvements": "detail", "model_answer": "STAR"}')["score"],
+            80,
+        )
+        self.assertEqual(parse_evaluation("Score: 7/10 overall")["score"], 70)
+        self.assertEqual(len(default_questions("Area", "Role", 3)), 3)
+
+        # 3. Dialog runs the full flow against a temp store (AI calls driven directly for determinism)
+        cfg = load_config(ROOT_DIR)
+        cfg.root_dir = tmp
+        cfg.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        store = ConversationStore(tmp / "data" / "conv.sqlite3")
+
+        dlg = MockInterviewDialog(cfg, store=store, theme="dark")
+        dlg._area = "ServiceNow"
+        dlg._role = "Senior ServiceNow Developer"
+        dlg._expected_count = 2
+        dlg._on_questions_ready('["Tell me about yourself.", "Describe a challenging project."]')
+        self.assertEqual(len(dlg._questions), 2)
+        self.assertIsNotNone(dlg._session_id, "A dedicated history session must be created")
+        self.assertEqual(dlg.stack.currentIndex(), 1)
+        self.assertEqual(dlg.lbl_progress.text(), "Question 1 / 2")
+
+        # 3a. Voice transcript lands in the editable answer box before submit (user requirement)
+        dlg._on_voice_transcribed("my spoken answer")
+        self.assertEqual(dlg.txt_answer.toPlainText(), "my spoken answer")
+        dlg._on_voice_transcribed("and more")
+        self.assertEqual(dlg.txt_answer.toPlainText(), "my spoken answer and more")
+
+        # 3b. Evaluation renders scored feedback and persists the turn
+        dlg._on_evaluation(
+            '{"score": 85, "strengths": "great", "improvements": "add metrics", "model_answer": "STAR model"}',
+            dlg._questions[0],
+            "my spoken answer and more",
+        )
+        self.assertEqual(len(dlg._records), 1)
+        self.assertEqual(dlg._records[0]["score"], 85)
+        self.assertFalse(dlg.feedback_card.isHidden(), "Feedback card should be shown after scoring")
+        self.assertIn("85/100", dlg.lbl_avg_score.text())
+
+        # 3c. Advance to the next question, then render the final report
+        dlg._on_next()
+        self.assertEqual(dlg.lbl_progress.text(), "Question 2 / 2")
+        dlg._on_evaluation('{"score": 60}', dlg._questions[1], "second answer")
+        self.assertEqual(len(dlg._records), 2)
+
+        dlg._on_report("# Mock Interview Report\n\n## Overall Assessment\nSolid performance.")
+        self.assertEqual(dlg.stack.currentIndex(), 2)
+        self.assertIn("Overall Assessment", dlg._report_markdown)
+
+        # 3d. Both turns and the report are persisted into the dedicated session
+        mock_sessions = [s for s in store.list_sessions() if "Mock Interview" in s["title"]]
+        self.assertTrue(mock_sessions, "Mock interview session should be listed")
+        turns = store.get_session_turns(mock_sessions[0]["id"])
+        self.assertGreaterEqual(len(turns), 3, "2 answers + final report expected in history")
+        self.assertTrue(all(t.source_type == "mock" for t in turns))
+        self.assertIn("Mock Interview", store.export_session_markdown(mock_sessions[0]["id"]))
+        dlg.close()
+        store.close()
+
+        # 4. Application wiring: overlay dock signal opens the dialog, theme propagates, shutdown cleans up
+        cfg_app = load_config(ROOT_DIR)
+        cfg_app.root_dir = tmp
+        cfg_app.update_llm_provider("mock", "mock-model", save_to_disk=False)
+        self.assertTrue(hasattr(cfg_app.hotkeys, "mock_interview"))
+        app = Application(cfg_app)
+        app._configure_ui()
+        self.assertTrue(hasattr(app.overlay, "btn_mock"), "Overlay must expose a mock-interview dock button")
+        app.overlay.request_mock_interview.emit()
+        self.assertIsInstance(app._mock_dialog, MockInterviewDialog)
+        app._on_theme_changed("dark")
+        self.assertEqual(app._mock_dialog._theme, "dark")
+        app.shutdown()
+        self.assertIsNone(app._mock_dialog)
+        app.overlay.close()
+
+        print("  [PASS] Mock interview prompts, parsing, flow, voice insert, history persistence & wiring verified.")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
 

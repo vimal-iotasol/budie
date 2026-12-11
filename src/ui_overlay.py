@@ -2658,6 +2658,8 @@ class ConversationHistoryDialog(QDialog):
                 badge, b_bg, b_fg = "Manual", t["surface_low"], t["on_surface_variant"]
             elif src == "call":
                 badge, b_bg, b_fg = "Call", t["live_container"], t["on_live_container"]
+            elif src == "mock":
+                badge, b_bg, b_fg = "Mock", t["warn_container"], t["on_warn_container"]
             else:
                 badge, b_bg, b_fg = "Screen", t["primary_container"], t["on_primary_container"]
             ts = html.escape(getattr(turn, "created_at", ""))
@@ -3155,7 +3157,7 @@ class OverlayWindow(QMainWindow):
     _BP_TITLE = 480       # brand wordmark "Budie"
     _BP_CAPSULE = 580     # "Call" / "Screen" text inside the centre capsule
     _BP_STATUS = 720      # status pill ("Listening" / "Paused")
-    _BP_DOCK_LABELS = 970 # "Clear" / "History" / "Settings" dock labels
+    _BP_DOCK_LABELS = 1060 # "Clear" / "History" / "Mock" / "Settings" dock labels
     _BP_UTIL = 500        # "Follow-up" / "Copy Last" utility-strip labels
     _BP_CLICKTHRU = 1100  # "Click-Thru" dock label
     _BP_RESUME = 1300     # active-resume chip
@@ -3163,6 +3165,7 @@ class OverlayWindow(QMainWindow):
 
     request_context_dialog = pyqtSignal()
     request_history_dialog = pyqtSignal()
+    request_mock_interview = pyqtSignal()
     request_analyze_media = pyqtSignal()
     request_screen_solve = pyqtSignal()
     request_manual_question = pyqtSignal(str)
@@ -3322,6 +3325,14 @@ class OverlayWindow(QMainWindow):
         self.btn_history.setToolTip("Open saved conversation history & study sheet export")
         self.btn_history.clicked.connect(self.request_history_dialog.emit)
 
+        self.btn_mock = QPushButton("")
+        self.btn_mock.setMinimumSize(26, 24)
+        self.btn_mock.setMaximumHeight(24)
+        self.btn_mock.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_mock.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.btn_mock.setToolTip("Practice an AI-powered mock interview for any role, area, or job description")
+        self.btn_mock.clicked.connect(self.request_mock_interview.emit)
+
         self.btn_settings = QPushButton("")
         self.btn_settings.setMinimumSize(26, 24)
         self.btn_settings.setMaximumHeight(24)
@@ -3367,6 +3378,7 @@ class OverlayWindow(QMainWindow):
         title_bar.addWidget(self.stealth_badge)
         title_bar.addWidget(self.btn_clear)
         title_bar.addWidget(self.btn_history)
+        title_bar.addWidget(self.btn_mock)
         title_bar.addWidget(self.btn_settings)
         title_bar.addWidget(self.btn_minimize)
         title_bar.addWidget(self.btn_maximize)
@@ -3805,6 +3817,7 @@ class OverlayWindow(QMainWindow):
             (1003, ord('P')),  # Settings: Ctrl+Shift+P
             (1004, ord('M')),  # Analyze Call: Ctrl+Shift+M
             (1005, ord('K')),  # Focus manual input: Ctrl+Shift+K
+            (1006, ord('I')),  # Mock interview: Ctrl+Shift+I
         ]
         for hid, vk in hotkeys:
             if hid not in self._native_hotkeys_registered:
@@ -3858,6 +3871,9 @@ class OverlayWindow(QMainWindow):
                         return (True, 0)
                     elif hid == 1005:  # Focus Manual Input (Ctrl+Shift+K)
                         self.focus_manual_question_input()
+                        return (True, 0)
+                    elif hid == 1006:  # Mock interview (Ctrl+Shift+I)
+                        self.request_mock_interview.emit()
                         return (True, 0)
                 elif msg.message == 0x0084:  # WM_NCHITTEST
                     if not getattr(self, "_is_maximized_custom", False) and not self._click_through:
@@ -3994,6 +4010,7 @@ class OverlayWindow(QMainWindow):
         #    never overflows the command bar while the window is resized.
         show_clear_label = width >= self._BP_DOCK_LABELS
         show_history_label = width >= self._BP_DOCK_LABELS
+        show_mock_label = width >= self._BP_DOCK_LABELS
         show_settings_label = width >= self._BP_DOCK_LABELS
         show_ct_label = width >= self._BP_CLICKTHRU
         icon_btn_w = 24 if ultra_narrow else 26
@@ -4066,6 +4083,19 @@ class OverlayWindow(QMainWindow):
                 self.btn_history.setStyleSheet(icon_btn_idle)
             self.btn_history.setIcon(_make_svg_icon("history", t["on_surface_variant"], 14))
             self.btn_history.setIconSize(QSize(14, 14))
+
+        if getattr(self, "btn_mock", None) is not None:
+            if show_mock_label:
+                self.btn_mock.setMinimumSize(26, 24)
+                self.btn_mock.setMaximumSize(16777215, 24)
+                self.btn_mock.setText("Mock")
+                self.btn_mock.setStyleSheet(dock_label_idle)
+            else:
+                self.btn_mock.setText("")
+                self.btn_mock.setFixedSize(icon_btn_w, 24)
+                self.btn_mock.setStyleSheet(icon_btn_idle)
+            self.btn_mock.setIcon(_make_svg_icon("briefcase", t["on_surface_variant"], 14))
+            self.btn_mock.setIconSize(QSize(14, 14))
 
         if getattr(self, "btn_settings", None) is not None:
             if show_settings_label:
@@ -4156,7 +4186,7 @@ class OverlayWindow(QMainWindow):
         if getattr(self, "_hints_expanded", False):
             self.hint_label.setText(
                 "Ctrl+Shift+M Call · Ctrl+Shift+S Screen · Ctrl+Shift+X Click-Thru · Ctrl+Shift+K Focus · "
-                "Ctrl+Shift+Space Flush · Ctrl+Shift+P Settings · Ctrl+Shift+C Clear · Ctrl+Shift+H Hide"
+                "Ctrl+Shift+I Mock · Ctrl+Shift+Space Flush · Ctrl+Shift+P Settings · Ctrl+Shift+C Clear · Ctrl+Shift+H Hide"
             )
         elif w <= 460:
             self.hint_label.setText("Ctrl+Shift+M Call · S Screen · X Click-Thru · K Ask")
